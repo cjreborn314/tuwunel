@@ -8,48 +8,74 @@ use axum::{
 	response::{IntoResponse, Response},
 	routing::{MethodFilter, on},
 };
-use futures::future::BoxFuture;
+#[cfg(debug_assertions)]
+use futures::FutureExt;
 use http::{Method, Request};
 use ruma::api::{IncomingRequest, path_builder::PathBuilder};
-use tuwunel_core::{Result, trace};
+use tuwunel_core::Result;
 
 use super::{Ruma, RumaResponse, State, auth::AuthDispatch};
 
-pub(in super::super) trait RumaHandler<T> {
-	fn add_route(&'static self, router: Router<State>, path: &str) -> Router<State>;
+/// Registers Matrix request handlers with a router.
+///
+/// Implementations convert incoming requests and dispatch them to endpoint handlers.
+pub trait RumaHandler<T> {
+	/// Registers every path declared by the request type.
+	///
+	/// Each path dispatches requests to this handler.
 	fn add_routes(&'static self, router: Router<State>) -> Router<State>;
-	fn call_route(handler: RouteHandler, state: State, request: Request<Body>) -> RouteResponse;
+
+	/// Registers the handler at one endpoint path.
+	///
+	/// The returned router dispatches matching requests to this handler.
+	fn add_route(&'static self, router: Router<State>, path: &str) -> Router<State>;
+
+	/// Dispatches an incoming request to the endpoint handler.
+	///
+	/// The returned future resolves to the HTTP response.
+	fn call_route(
+		handler: RouteHandler,
+		state: State,
+		request: Request<Body>,
+	) -> impl Future<Output = Response> + Send + 'static;
 }
 
-pub(in super::super) trait RouterExt {
-	fn ruma_route<H, T>(self, handler: &'static H) -> Self
-	where
-		H: RumaHandler<T>;
+/// Extends routers with Matrix endpoint registration.
+///
+/// Each handler registers the paths declared by its request type.
+pub trait RouterExt {
+	/// Registers a Matrix endpoint handler with this router.
+	///
+	/// The handler supplies the paths declared by its request type.
+	#[must_use]
+	fn ruma_route<H: RumaHandler<T>, T>(self, handler: &'static H) -> Self;
 }
 
-/// A route handler reduced to one fn-pointer shape: axum's generic routing
-/// stack instantiates once for this type instead of once per endpoint.
-#[derive(Clone, Copy)]
-struct Route {
-	call: RouteCall,
+struct Route<Fut> {
+	call: RouteCall<Fut>,
 	handler: RouteHandler,
 }
 
-type RouteCall = fn(RouteHandler, State, Request<Body>) -> RouteResponse;
+type RouteCall<Fut> = fn(RouteHandler, State, Request<Body>) -> Fut;
 type RouteHandler = &'static (dyn Any + Send + Sync);
-type RouteResponse = BoxFuture<'static, Response>;
+
+impl<Fut> Copy for Route<Fut> {}
+
+impl<Fut> Clone for Route<Fut> {
+	fn clone(&self) -> Self { *self }
+}
 
 impl RouterExt for Router<State> {
-	fn ruma_route<H, T>(self, handler: &'static H) -> Self
-	where
-		H: RumaHandler<T>,
-	{
+	fn ruma_route<H: RumaHandler<T>, T>(self, handler: &'static H) -> Self {
 		handler.add_routes(self)
 	}
 }
 
-impl Handler<(), State> for Route {
-	type Future = RouteResponse;
+impl<Fut> Handler<(), State> for Route<Fut>
+where
+	Fut: Future<Output = Response> + Send + 'static,
+{
+	type Future = Fut;
 
 	fn call(self, request: Request<Body>, state: State) -> Self::Future {
 		(self.call)(self.handler, state, request)
@@ -59,14 +85,14 @@ impl Handler<(), State> for Route {
 macro_rules! ruma_handler {
 	( $($tx:ident),* $(,)? ) => {
 		#[allow(clippy::allow_attributes, non_snake_case)]
-		impl<Err, Req, Fut, Fun, $($tx,)*> RumaHandler<($($tx,)* Ruma<Req>,)> for Fun
+		impl<Err, Req, Fut, Fun, const ADMIN: bool, $($tx,)*> RumaHandler<($($tx,)* Ruma<Req, ADMIN>,)> for Fun
 		where
-			Fun: Fn($($tx,)* Ruma<Req>,) -> Fut + Send + Sync + 'static,
-			Fut: Future<Output = Result<Req::OutgoingResponse, Err>> + Send,
+			Fun: Fn($($tx,)* Ruma<Req, ADMIN>,) -> Fut + Send + Sync + 'static,
+			Fut: Future<Output = Result<Req::OutgoingResponse, Err>> + Send + 'static,
 			Req: IncomingRequest + Debug + Send + Sync + 'static,
 			Req::Authentication: AuthDispatch,
-			Err: IntoResponse + Debug + Send,
-			<Req as IncomingRequest>::OutgoingResponse: Debug + Send,
+			Err: IntoResponse + Send,
+			<Req as IncomingRequest>::OutgoingResponse: Send,
 			$( $tx: FromRequestParts<State> + Send + Sync + 'static, )*
 		{
 			fn add_routes(&'static self, router: Router<State>) -> Router<State> {
@@ -85,7 +111,7 @@ macro_rules! ruma_handler {
 				handler: RouteHandler,
 				state: State,
 				request: Request<Body>,
-			) -> RouteResponse {
+			) -> impl Future<Output = Response> + Send + 'static {
 				let handler: &'static Fun = handler
 					.downcast_ref()
 					.expect("route handler matches the type it registered with");
@@ -101,18 +127,21 @@ macro_rules! ruma_handler {
 					)*
 
 					let request = Request::from_parts(parts, body);
-					let args = match Ruma::<Req>::from_request(request, &state).await {
+					let args = match Ruma::<Req, ADMIN>::from_request(request, &state).await {
 						| Err(error) => return error.into_response(),
 						| Ok(args) => args,
 					};
 
-					match handler($($tx,)* args).await.inspect(|response| trace!(?response)) {
+					match handler($($tx,)* args).await {
 						| Err(error) => error.into_response(),
 						| Ok(response) => RumaResponse(response).into_response(),
 					}
 				};
 
-				Box::pin(response)
+				cfg_select! {
+					debug_assertions => response.boxed(), // compile-time firewall per route
+					_ => response,
+				}
 			}
 		}
 	}

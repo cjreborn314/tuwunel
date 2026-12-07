@@ -4,15 +4,20 @@
 //! commits them only when [`Txn::execute`] consumes it. Typed operations use
 //! the database codec, while raw operations preserve caller-provided bytes.
 
-use std::{fmt::Debug, iter::once, sync::Arc};
+use std::{
+	error::Error as StdError,
+	fmt::{self, Debug, Display},
+	iter::once,
+	sync::Arc,
+};
 
 use rocksdb::WriteBatch;
 use serde::Serialize;
-use tuwunel_core::implement;
+use tuwunel_core::{Error, Result, error, implement};
 
 use crate::{
 	Engine, Map,
-	keyval::{serialize_key, serialize_val},
+	keyval::{Key, Slice, serialize_key, serialize_val},
 	util::or_else,
 };
 
@@ -27,10 +32,23 @@ pub struct Txn {
 	engine: Arc<Engine>,
 }
 
+/// Failure stage of a fallible transaction commit.
+///
+/// A sync failure follows an accepted atomic write, so callers must reconcile
+/// the stored bytes before advancing dependent work.
+#[derive(Debug)]
+pub enum TxnError {
+	/// The engine rejected the batch write.
+	Write(Error),
+
+	/// The batch was accepted but the WAL durability barrier failed.
+	Sync(Error),
+}
+
 /// Record parser yielding each queued key with its resolved map.
 struct Keys<'a> {
 	engine: &'a Engine,
-	data: &'a [u8],
+	data: Key<'a>,
 }
 
 /// Batch representation header: a fixed64 sequence then a fixed32 count.
@@ -61,6 +79,21 @@ impl TryFrom<u8> for Tag {
 			| unrecognized => Err(unrecognized),
 		}
 	}
+}
+
+impl Display for TxnError {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		match self {
+			| Self::Write(error) => write!(f, "transaction write failed: {error}"),
+			| Self::Sync(error) => write!(f, "transaction written but WAL sync failed: {error}"),
+		}
+	}
+}
+
+impl StdError for TxnError {}
+
+impl From<TxnError> for Error {
+	fn from(error: TxnError) -> Self { Self::Std(error.into()) }
 }
 
 /// Creates an empty transaction for one database engine.
@@ -97,8 +130,8 @@ pub fn with_capacity_bytes(engine: &Arc<Engine>, capacity_bytes: usize) -> Self 
 pub fn insert<I, K, V>(map: &Map, items: I) -> Self
 where
 	I: IntoIterator<Item = (K, V)>,
-	K: AsRef<[u8]>,
-	V: AsRef<[u8]>,
+	K: AsRef<Slice>,
+	V: AsRef<Slice>,
 {
 	items
 		.into_iter()
@@ -116,8 +149,8 @@ where
 #[implement(Txn)]
 pub fn insert_slice<K, V>(map: &Map, items: &[(K, V)]) -> Self
 where
-	K: AsRef<[u8]>,
-	V: AsRef<[u8]>,
+	K: AsRef<Slice>,
+	V: AsRef<Slice>,
 {
 	let capacity_bytes = size_hint(items.iter().map(|(key, val)| (key, val)));
 
@@ -144,8 +177,8 @@ where
 pub fn insert_each<'a, I, K, V>(items: I) -> Self
 where
 	I: IntoIterator<Item = (&'a Map, K, V)>,
-	K: AsRef<[u8]>,
-	V: AsRef<[u8]>,
+	K: AsRef<Slice>,
+	V: AsRef<Slice>,
 {
 	let mut items = items.into_iter();
 	let (map, key, val) = items
@@ -261,7 +294,7 @@ where
 pub fn put_raw<K, V>(&mut self, map: &Map, key: K, val: V)
 where
 	K: Serialize + Debug,
-	V: AsRef<[u8]>,
+	V: AsRef<Slice>,
 {
 	self.assert_map(map);
 
@@ -283,7 +316,7 @@ where
 #[implement(Txn)]
 pub fn raw_put<K, V>(&mut self, map: &Map, key: K, val: V)
 where
-	K: AsRef<[u8]>,
+	K: AsRef<Slice>,
 	V: Serialize,
 {
 	self.assert_map(map);
@@ -326,7 +359,7 @@ where
 #[implement(Txn)]
 pub fn del_raw<K>(&mut self, map: &Map, key: K)
 where
-	K: AsRef<[u8]>,
+	K: AsRef<Slice>,
 {
 	self.assert_map(map);
 	self.batch.delete_cf(&map.cf(), key);
@@ -336,13 +369,78 @@ where
 /// watchers.
 ///
 /// An empty transaction returns without touching the engine. For a nonempty
-/// batch, notifications occur only after the write and any required flush
-/// succeed.
+/// batch, notifications occur only after the write, and a failed flush is
+/// logged instead of panicking.
 ///
 /// # Panics
 ///
-/// Panics when RocksDB rejects the batch write or when the required database
-/// flush fails.
+/// Panics when RocksDB rejects the batch write.
+#[implement(Txn)]
+#[inline]
+pub fn execute(self) {
+	if self.is_empty() {
+		return;
+	}
+
+	self.commit();
+}
+
+/// Commits an atomic batch and explicitly synchronizes the WAL to disk.
+///
+/// Unlike [`Txn::execute`], the durability barrier runs even while corked.
+/// Watchers are notified after an accepted write, including a failed sync.
+/// Empty batches perform neither a write nor a sync.
+#[implement(Txn)]
+#[tracing::instrument(level = "trace", skip_all)]
+pub fn try_execute(self) -> Result<(), TxnError> {
+	if self.is_empty() {
+		return Ok(());
+	}
+
+	self.write().map_err(TxnError::Write)?;
+	let synced = self.sync().map_err(TxnError::Sync);
+
+	self.notify();
+	synced
+}
+
+/// Commits an atomic batch and leaves its durability barrier to the caller.
+///
+/// A rejected write is returned and watchers are notified after an accepted
+/// one, as in [`Txn::try_execute`]. Nothing is flushed or synchronized, so a
+/// run of these batches ends with [`Engine::sync`] before any write that
+/// depends on them. Empty batches perform no write.
+#[implement(Txn)]
+#[tracing::instrument(level = "trace", skip_all, err)]
+pub fn try_write(self) -> Result {
+	if self.is_empty() {
+		return Ok(());
+	}
+
+	self.write().inspect(|()| self.notify())
+}
+
+#[implement(Txn)]
+#[tracing::instrument(level = "trace", skip_all)]
+fn write(&self) -> Result {
+	self.engine
+		.db
+		.write_opt(&self.batch, &self.engine.write_options)
+		.or_else(or_else)
+}
+
+#[implement(Txn)]
+#[tracing::instrument(level = "trace", skip_all)]
+fn sync(&self) -> Result { self.engine.sync() }
+
+/// Commits the batch atomically, flushes unless corked, and notifies matchers.
+///
+/// Batch must not be empty. Notifications occur only after the write, and a
+/// failed flush is logged instead of panicking.
+///
+/// # Panics
+///
+/// Panics when RocksDB rejects the batch write.
 #[implement(Txn)]
 #[tracing::instrument(
 	level = "trace",
@@ -352,19 +450,17 @@ where
 		bytes = self.size_in_bytes(),
 	)
 )]
-pub fn execute(self) {
-	if self.is_empty() {
-		return;
-	}
+fn commit(self) {
+	debug_assert!(!self.is_empty(), "Txn must not be empty.");
 
-	self.engine
-		.db
-		.write_opt(&self.batch, &self.engine.write_options)
-		.or_else(or_else)
+	self.write()
 		.expect("database transaction execute error");
 
 	if !self.engine.corked() {
-		self.engine.flush().expect("database flush error");
+		self.engine
+			.flush()
+			.inspect_err(|e| error!(?e, "database flush error"))
+			.ok();
 	}
 
 	self.notify();
@@ -394,7 +490,7 @@ fn notify(&self) {
 /// Iteration panics if a record has an unsupported operation tag, is truncated,
 /// or contains a varint whose fifth byte retains its continuation bit.
 #[implement(Txn)]
-pub fn keys(&self) -> impl Iterator<Item = (Arc<Map>, &[u8])> + '_ {
+pub fn keys(&self) -> impl Iterator<Item = (Arc<Map>, &Slice)> + '_ {
 	let data = self.batch.data();
 
 	Keys {
@@ -449,8 +545,8 @@ pub fn clear(&mut self) { self.batch.clear(); }
 #[implement(Txn)]
 pub fn insert_raw<K, V>(&mut self, map: &Map, key: K, val: V)
 where
-	K: AsRef<[u8]>,
-	V: AsRef<[u8]>,
+	K: AsRef<Slice>,
+	V: AsRef<Slice>,
 {
 	self.assert_map(map);
 	self.batch.put_cf(&map.cf(), key, val);
@@ -475,7 +571,7 @@ fn assert_map(&self, map: &Map) {
 }
 
 impl<'a> Iterator for Keys<'a> {
-	type Item = (Arc<Map>, &'a [u8]);
+	type Item = (Arc<Map>, Key<'a>);
 
 	fn next(&mut self) -> Option<Self::Item> {
 		while !self.data.is_empty() {
@@ -502,8 +598,8 @@ impl<'a> Iterator for Keys<'a> {
 /// Panics when any map belongs to another database engine.
 impl<'a, K, V> Extend<(&'a Map, K, V)> for Txn
 where
-	K: AsRef<[u8]>,
-	V: AsRef<[u8]>,
+	K: AsRef<Slice>,
+	V: AsRef<Slice>,
 {
 	fn extend<I>(&mut self, items: I)
 	where
@@ -525,7 +621,7 @@ where
 /// Panics when any map belongs to another database engine.
 impl<'a, K> Extend<(&'a Map, K)> for Txn
 where
-	K: AsRef<[u8]>,
+	K: AsRef<Slice>,
 {
 	fn extend<I>(&mut self, items: I)
 	where
@@ -543,7 +639,7 @@ where
 /// tags, truncated fields, and varints whose fifth byte retains its
 /// continuation bit return `None` and may leave the input advanced through the
 /// parsed prefix.
-pub(crate) fn next_record<'a>(data: &mut &'a [u8]) -> Option<(u32, &'a [u8])> {
+pub(crate) fn next_record<'a>(data: &mut Key<'a>) -> Option<(u32, Key<'a>)> {
 	let (&tag, rest) = data.split_first()?;
 	*data = rest;
 
@@ -567,7 +663,7 @@ pub(crate) fn next_record<'a>(data: &mut &'a [u8]) -> Option<(u32, &'a [u8])> {
 ///
 /// The returned slice borrows the original batch representation, and `data`
 /// advances past it. Invalid lengths or truncated input return `None`.
-fn take_varstring<'a>(data: &mut &'a [u8]) -> Option<&'a [u8]> {
+fn take_varstring<'a>(data: &mut Key<'a>) -> Option<Key<'a>> {
 	let len = take_varint32(data)?.try_into().ok()?;
 
 	let (string, rest) = data.split_at_checked(len)?;
@@ -580,7 +676,7 @@ fn take_varstring<'a>(data: &mut &'a [u8]) -> Option<&'a [u8]> {
 ///
 /// The parser consumes at most five bytes and advances `data` as bytes are
 /// read. A missing byte or a continuation bit on the fifth byte returns `None`.
-fn take_varint32(data: &mut &[u8]) -> Option<u32> {
+fn take_varint32(data: &mut &Slice) -> Option<u32> {
 	let mut result = 0_u32;
 
 	for shift in (0_u32..32).step_by(7) {
@@ -604,8 +700,8 @@ fn take_varint32(data: &mut &[u8]) -> Option<u32> {
 fn size_hint<'a, K, V, I>(items: I) -> usize
 where
 	I: Iterator<Item = (&'a K, &'a V)>,
-	K: AsRef<[u8]> + 'a,
-	V: AsRef<[u8]> + 'a,
+	K: AsRef<Slice> + 'a,
+	V: AsRef<Slice> + 'a,
 {
 	items.fold(HEADER, |capacity_bytes, (key, val)| {
 		capacity_bytes

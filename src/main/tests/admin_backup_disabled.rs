@@ -1,10 +1,6 @@
 #![cfg(test)]
 
-use std::{
-	env::temp_dir,
-	fs::{create_dir_all, remove_dir_all},
-	process::id as process_id,
-};
+use std::fs::{create_dir_all, remove_dir_all};
 
 use tuwunel::{Args, Runtime, Server, async_exec};
 use tuwunel_core::Result;
@@ -13,22 +9,18 @@ use tuwunel_core::Result;
 /// report the failure rather than report success having done nothing.
 #[test]
 fn admin_backup_disabled() -> Result {
-	let dir = temp_dir().join(format!("tuwunel-backup-disabled-{}", process_id()));
+	let dir = Args::test_database_path("backup-disabled");
 	let db = dir.join("db");
 	let backup = dir.join("backup");
 
 	create_dir_all(&db)?;
 	create_dir_all(&backup)?;
 
-	let mut args = Args::default_test(&["smoke", "fresh", "cleanup"]);
-
-	args.option.extend([
-		format!("database_path=\"{}\"", db.display()),
-		format!("database_backup_path=\"{}\"", backup.display()),
-		"database_backups_to_keep=0".to_owned(),
-	]);
-
-	args.execute.push("server backup-database".into());
+	let args = Args::default_test(&["smoke", "fresh", "cleanup"])
+		.with_database_path(&db)
+		.with_path_option("database.backup.path", &backup)
+		.with_option("database.backup.keep=0")
+		.with_execute("server backup-database");
 
 	let runtime = Runtime::new(Some(&args))?;
 	let server = Server::new(Some(&args), Some(&runtime))?;

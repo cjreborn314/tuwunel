@@ -12,12 +12,13 @@ use ruma::{
 use serde::{Deserialize, de::IgnoredAny};
 use tuwunel_core::{
 	Result, error,
-	matrix::pdu::PduCount,
+	result::NotFound,
 	smallvec::SmallVec,
 	trace,
 	utils::{ReadyExt, TryReadyExt, stream::TryIgnore},
 };
 use tuwunel_database::{Deserialized, Interfix, Json, KeyBuf, Map, Txn, serialize_key};
+use tuwunel_matrix::pdu::PduCount;
 
 use super::{PrivateRead, ThreadKind};
 
@@ -153,7 +154,11 @@ impl Data {
 	/// An identical event id never advances. A position that does not resolve
 	/// to a known PDU falls through to acceptance, so a receipt this server
 	/// cannot order is never silently dropped.
-	async fn receipt_advanced(&self, current: Option<&EventId>, incoming: &EventId) -> bool {
+	pub(super) async fn receipt_advanced(
+		&self,
+		current: Option<&EventId>,
+		incoming: &EventId,
+	) -> bool {
 		match current {
 			| None => true,
 			| Some(current) if current == incoming => false,
@@ -438,7 +443,8 @@ impl Data {
 			.qry(&key)
 			.await
 			.deserialized()
-			.or_else(|error| error.is_not_found().then_some(0).ok_or(error))
+			.optional()
+			.map(|count| count.unwrap_or(0))
 	}
 
 	#[inline]
@@ -463,7 +469,8 @@ impl Data {
 			.qry(&key)
 			.await
 			.deserialized()
-			.or_else(|error| error.is_not_found().then_some(0).ok_or(error))
+			.optional()
+			.map(|count| count.unwrap_or(0))
 	}
 
 	#[inline]

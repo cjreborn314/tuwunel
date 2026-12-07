@@ -1,26 +1,31 @@
-use futures::{
-	Stream, TryFutureExt, TryStreamExt,
-	future::Either::{Left, Right},
-};
+//! Streams, indexes, and deletes accepted room timeline rows.
+//!
+//! Directional scans use encoded room-local counts, while a secondary index
+//! supports timestamp lookup. Decoded streams apply requester-specific event
+//! presentation without changing which rows are selected.
+
+use futures::{Stream, StreamExt, TryFutureExt, TryStreamExt};
 use ruma::{MilliSecondsSinceUnixEpoch, RoomId, UInt, UserId, api::Direction};
 use tuwunel_core::{
-	Result, at, err, implement,
-	matrix::pdu::{PduCount, PduEvent},
-	trace,
-	utils::{
-		result::LogErr,
-		stream::{TryIgnore, TryReadyExt, TryWidebandExt},
-	},
+	Result, at, err, implement, trace,
+	utils::stream::{TryIgnore, TryReadyExt, TryWidebandExt},
 	warn,
 };
 use tuwunel_database::{KeyVal, keyval::Val};
+use tuwunel_matrix::pdu::{PduCount, PduEvent};
 
 use super::{PduId, RawPduId};
 
+/// Standard item yielded by decoded room timeline streams.
+///
+/// The count is the event's room-local pagination token. The producer
+/// determines whether the decoded PDU receives presentation adjustments.
 pub type PdusIterItem = (PduCount, PduEvent);
 
-/// Offset-binary `u64` of a PDU count, so key order matches signed value order
-/// (backfilled negatives sort below normal positives).
+/// Converts a signed PDU-count encoding into ordered offset-binary form.
+///
+/// The transformation preserves signed numeric ordering in unsigned database
+/// keys, placing negative backfilled counts before positive normal counts.
 #[must_use]
 pub fn bias_count(count: [u8; 8]) -> u64 {
 	i64::from_be_bytes(count)
@@ -28,6 +33,11 @@ pub fn bias_count(count: [u8; 8]) -> u64 {
 		.cast_unsigned()
 }
 
+/// Deletes every accepted timeline row belonging to a room.
+///
+/// Each event's accepted row, ID mapping, outlier copy, and timestamp index are
+/// removed in one transaction. An error stops the scan after any prior events
+/// were already removed, and metadata owned by other services is not purged.
 #[implement(super::Service)]
 pub async fn delete_pdus(&self, room_id: &RoomId) -> Result {
 	let current = self
@@ -62,6 +72,11 @@ pub async fn delete_pdus(&self, room_id: &RoomId) -> Result {
 		.await
 }
 
+/// Streams decoded room events from the timestamp index in one direction.
+///
+/// The timestamp boundary is inclusive. `user_id` controls sender-only
+/// unsigned fields, while event age is always updated. It does not filter
+/// which events are yielded.
 #[implement(super::Service)]
 pub fn pdus_near_ts(
 	&self,
@@ -77,9 +92,14 @@ pub fn pdus_near_ts(
 				.map_ok(|pdu| (pdu_id, pdu))
 				.await
 		})
-		.ready_and_then(move |item| Self::each_pdu(item, user_id))
+		.map_ok(move |item| Self::each_pdu(item, user_id))
 }
 
+/// Streams timestamp and PDU-ID pairs from the room timestamp index.
+///
+/// Forward scans begin at the first row at or after the timestamp, while
+/// backward scans begin at the first row at or before it. Only rows for the
+/// requested room are yielded.
 #[implement(super::Service)]
 pub fn pdu_ids_near_ts(
 	&self,
@@ -99,16 +119,17 @@ pub fn pdu_ids_near_ts(
 		.map_err(|e| err!(Request(NotFound("Room not found: {e:?}"))))
 		.map_ok(move |shortroomid| {
 			match dir {
-				| Forward => Left(self.db.roomid_tscount_pducount.stream_from(&(
-					room_id,
-					ts,
-					u64::MIN,
-				))),
-				| Backward => Right(self.db.roomid_tscount_pducount.rev_stream_from(&(
-					room_id,
-					ts,
-					u64::MAX,
-				))),
+				| Forward => self
+					.db
+					.roomid_tscount_pducount
+					.stream_from(&(room_id, ts, u64::MIN))
+					.left_stream(),
+
+				| Backward => self
+					.db
+					.roomid_tscount_pducount
+					.rev_stream_from(&(room_id, ts, u64::MAX))
+					.right_stream(),
 			}
 			.ready_try_take_while(
 				move |((room_id_, ..), _): &KeyVal<'_>| Ok(room_id == *room_id_),
@@ -120,8 +141,11 @@ pub fn pdu_ids_near_ts(
 		.try_flatten_stream()
 }
 
-/// Returns an iterator over all PDUs in a room. Unknown rooms produce no
-/// items.
+/// Streams all accepted PDUs in a room in forward order.
+///
+/// The requesting user receives sender-only unsigned fields where
+/// applicable. Unknown rooms and all per-item storage or decoding errors are
+/// suppressed, producing only successfully presented events.
 #[implement(super::Service)]
 #[inline]
 pub fn all_pdus<'a>(
@@ -133,8 +157,11 @@ pub fn all_pdus<'a>(
 		.ignore_err()
 }
 
-/// Returns an iterator over all events and their tokens in a room that
-/// happened after the event with id `from` in order.
+/// Streams accepted room events after an optional count in forward order.
+///
+/// The count boundary is exclusive and defaults to the minimum count. The
+/// optional user controls presentation only; stream, storage, and decoding
+/// errors remain visible to the caller.
 #[implement(super::Service)]
 #[tracing::instrument(skip(self), level = "debug")]
 pub fn pdus<'a>(
@@ -156,8 +183,11 @@ pub fn pdus<'a>(
 		.try_flatten_stream()
 }
 
-/// Returns an iterator over all events and their tokens in a room that
-/// happened before the event with id `until` in reverse-order.
+/// Streams accepted room events before an optional count in reverse order.
+///
+/// The count boundary is exclusive and defaults to the maximum count. The
+/// optional user controls presentation only; stream, storage, and decoding
+/// errors remain visible to the caller.
 #[implement(super::Service)]
 #[tracing::instrument(skip(self), level = "debug")]
 pub fn pdus_rev<'a>(
@@ -179,11 +209,19 @@ pub fn pdus_rev<'a>(
 		.try_flatten_stream()
 }
 
+/// Streams raw JSON values from all accepted timeline rows.
+///
+/// Values borrow the database cursor and must be owned before they are retained
+/// across another poll. Storage errors remain in the stream.
 #[implement(super::Service)]
 pub fn pdus_raw(&self) -> impl Stream<Item = Result<Val<'_>>> + Send {
 	self.db.pduid_pdu.raw_stream().map_ok(at!(1))
 }
 
+/// Streams raw JSON values from all outlier rows.
+///
+/// Values borrow the database cursor and must be owned before they are retained
+/// across another poll. Storage errors remain in the stream.
 #[implement(super::Service)]
 pub fn outlier_pdus_raw(&self) -> impl Stream<Item = Result<Val<'_>>> + Send {
 	self.db
@@ -197,16 +235,10 @@ fn each_slice((pdu_id, pdu): KeyVal<'_>, user_id: Option<&UserId>) -> Result<Pdu
 	let pdu_id: RawPduId = pdu_id.into();
 	let pdu = serde_json::from_slice::<PduEvent>(pdu)?;
 
-	Self::each_pdu((pdu_id, pdu), user_id)
+	Ok(Self::each_pdu((pdu_id, pdu), user_id))
 }
 
 #[implement(super::Service)]
-fn each_pdu(
-	(pdu_id, mut pdu): (RawPduId, PduEvent),
-	user_id: Option<&UserId>,
-) -> Result<PdusIterItem> {
-	pdu.remove_transaction_id_unless_sender(user_id);
-	pdu.add_age().log_err().ok();
-
-	Ok((pdu_id.pdu_count(), pdu))
+fn each_pdu((pdu_id, pdu): (RawPduId, PduEvent), user_id: Option<&UserId>) -> PdusIterItem {
+	(pdu_id.pdu_count(), pdu.served_to(user_id))
 }

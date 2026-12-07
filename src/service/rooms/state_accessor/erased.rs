@@ -1,3 +1,9 @@
+//! Applies sender-erasure pruning to client and federation event views.
+//!
+//! The helpers retain original events when erasure is disabled or redaction
+//! inputs cannot be resolved. Membership lookup failures are treated as not
+//! joined and can therefore trigger pruning.
+
 use futures::FutureExt;
 use ruma::{
 	CanonicalJsonObject, CanonicalJsonValue, EventId, RoomId, ServerName, UserId,
@@ -5,17 +11,18 @@ use ruma::{
 };
 use tuwunel_core::{
 	implement,
-	matrix::{Event, Pdu},
 	utils::{
 		BoolExt,
-		future::BoolExt as _,
 		result::{FlatOk, LogErr},
 	},
 };
+use tuwunel_matrix::{Event, Pdu};
 
-/// MSC4025: prune a federation-served event: its sender is erased and
-/// `origin` had no user joined in the room state at the event. Composes with
-/// history visibility rather than replacing it.
+/// Applies MSC4025 pruning to an event served over federation.
+///
+/// The event is pruned when its sender is erased and `origin` had no joined
+/// user at the event. This check composes with history visibility rather than
+/// replacing it, and unresolved redaction inputs leave the event intact.
 #[implement(super::Service)]
 pub async fn erased_for_server(
 	&self,
@@ -25,6 +32,8 @@ pub async fn erased_for_server(
 	if !self
 		.services
 		.config
+		.rooms
+		.redaction
 		.enforce_erasure_over_federation
 	{
 		return pdu;
@@ -102,17 +111,16 @@ pub async fn erased_view(&self, user_id: &UserId, pdu: &Pdu) -> Option<Pdu> {
 /// MSC4025: whether `pdu` serves pruned to `user_id`: its sender is erased
 /// and the recipient was not joined in the room state at the event.
 ///
-/// Both lookups are polled concurrently, the erasure check first. A false
-/// result there resolves the conjunction without waiting on the membership
-/// read.
+/// The erasure check runs first and alone: it is a point get that is almost
+/// always false, while the membership read is a state lookup that only an
+/// erased sender needs.
 #[implement(super::Service)]
 pub async fn erased_for(&self, user_id: &UserId, pdu: &Pdu) -> bool {
-	let is_erased = self.services.users.is_erased(pdu.sender());
-	let not_joined = self
-		.user_membership_at_pdu(user_id, pdu)
-		.map(|membership| membership.ne(&MembershipState::Join));
-
-	is_erased.and(not_joined).await
+	self.services.users.is_erased(pdu.sender()).await
+		&& self
+			.user_membership_at_pdu(user_id, pdu)
+			.map(|membership| membership.ne(&MembershipState::Join))
+			.await
 }
 
 /// Prune per the room version's redaction rules. The pruned form carries no

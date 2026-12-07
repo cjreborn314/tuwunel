@@ -9,6 +9,7 @@ mod bcrypt;
 
 pub mod sha256;
 
+pub use self::argon::{Cost, PhcString, password};
 use crate::Result;
 
 /// Verifies a plaintext password against an encoded Argon2 or bcrypt password
@@ -28,10 +29,3 @@ pub fn verify_password(password: &str, password_hash: &str) -> Result {
 /// [`password`] once the plaintext is known.
 #[must_use]
 pub fn is_legacy_password_hash(password_hash: &str) -> bool { bcrypt::is_hash(password_hash) }
-
-/// Hashes a plaintext password with Argon2id.
-///
-/// A fresh random salt is generated for every call. The result is a
-/// PHC-formatted string containing the salt and parameters needed for
-/// verification.
-pub fn password(password: &str) -> Result<String> { argon::password(password) }

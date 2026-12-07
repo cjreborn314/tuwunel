@@ -1,30 +1,42 @@
+//! Constructs and signs local room events without persisting them.
+//!
+//! The builder derives authorization events, depth, predecessor hashes, and
+//! unsigned prior-state data from the current room. Room-version rules then
+//! govern canonical hashing, signing, event IDs, and room IDs.
+
 use std::cmp;
 
 use futures::{StreamExt, TryStreamExt};
 use ruma::{
-	CanonicalJsonObject, CanonicalJsonValue, MilliSecondsSinceUnixEpoch, OwnedEventId,
-	OwnedRoomId, RoomId, UserId,
-	events::{StateEventType, TimelineEventType, room::create::RoomCreateEventContent},
+	CanonicalJsonObject, CanonicalJsonValue, MilliSecondsSinceUnixEpoch, OwnedRoomId, RoomId,
+	UserId,
+	events::{TimelineEventType, room::create::RoomCreateEventContent},
 	room_version_rules::RoomIdFormatVersion,
 	uint,
 };
 use serde_json::value::to_raw_value;
 use tuwunel_core::{
 	Err, Error, Result, err, implement,
-	matrix::{
-		event::{Event, StateKey, TypeExt},
-		pdu::{EventHash, PduBuilder, PduEvent, PrevEvents, check_rules},
-		room_version,
-	},
 	utils::{
 		IterStream, ReadyExt, TryReadyExt, millis_since_unix_epoch, stream::TryIgnore,
 		to_canonical_object,
 	},
 };
+use tuwunel_matrix::{
+	event::Event,
+	pdu::{EventHash, PduBuilder, PduEvent, PrevEvents, check_rules},
+	room::state::resolution::auth_check,
+	room_version,
+};
 
 use super::RoomMutexGuard;
-use crate::rooms::state_res;
 
+/// Builds a canonical signed PDU and its structured representation.
+///
+/// Up to twenty current forward extremities become predecessors, and a
+/// non-create event is rejected when no predecessor is available. The event is
+/// authorization-checked and formatted under the room version, including the
+/// version-specific room-ID rules, but is not persisted here.
 #[implement(super::Service)]
 pub async fn create_hash_and_sign_event(
 	&self,
@@ -147,20 +159,9 @@ pub async fn create_hash_and_sign_event(
 			.collect(),
 	};
 
-	let auth_fetch = async |k: StateEventType, s: StateKey| {
-		auth_events
-			.get(&k.with_state_key(s.as_str()))
-			.map(ToOwned::to_owned)
-			.ok_or_else(|| err!(Request(NotFound("Missing auth events"))))
-	};
-
-	state_res::auth_check(
-		&version_rules,
-		&pdu,
-		&async |event_id: OwnedEventId| self.get_pdu(&event_id).await,
-		&auth_fetch,
-	)
-	.await?;
+	auth_check(&version_rules, &pdu, self, &auth_events)
+		.await?
+		.into_result()?;
 
 	// Hash and sign
 	let mut pdu_json = to_canonical_object(&pdu).map_err(|e| {

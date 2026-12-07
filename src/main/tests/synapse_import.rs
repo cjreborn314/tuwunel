@@ -83,7 +83,7 @@ async fn exercise(services: &Services, export_path: &std::path::Path) -> Result 
 	let command = format!("users import-synapse {}", export_path.display());
 	let output = match services
 		.admin
-		.command_in_place(command.clone(), None)
+		.command_in_place(command.clone().into())
 		.await
 	{
 		| Ok(Some(output)) => output.as_str().to_owned(),
@@ -243,7 +243,7 @@ async fn exercise(services: &Services, export_path: &std::path::Path) -> Result 
 	check(
 		services
 			.admin
-			.command_in_place(command, None)
+			.command_in_place(command.into())
 			.await
 			.is_err(),
 		"re-import refused",
@@ -281,7 +281,7 @@ async fn exercise(services: &Services, export_path: &std::path::Path) -> Result 
 async fn admin_output(services: &Services, command: &str) -> Result<String> {
 	match services
 		.admin
-		.command_in_place(command.to_owned(), None)
+		.command_in_place(command.to_owned().into())
 		.await
 	{
 		| Ok(Some(output)) => Ok(output.as_str().to_owned()),

@@ -3,14 +3,13 @@ use ruma::{
 	CanonicalJsonObject, EventId, RoomId, RoomVersionId, ServerName, events::TimelineEventType,
 };
 use tuwunel_core::{
-	Err, Result, debug, debug_info, err, implement,
-	matrix::{Event, PduEvent, event::TypeExt, room_version},
-	ref_at, trace,
+	Err, Result, debug, debug_info, implement, trace,
 	utils::{ReadyExt, future::TryExtExt, stream::IterStream},
 	warn,
 };
-
-use crate::rooms::state_res;
+use tuwunel_matrix::{
+	Event, PduEvent, event::TypeExt, room::state::resolution::auth_check, room_version,
+};
 
 #[implement(super::Service)]
 #[cfg_attr(unabridged, tracing::instrument(
@@ -89,6 +88,7 @@ pub(super) async fn handle_outlier_pdu(
 		//    the auth events are also rejected "due to auth events"
 		// NOTE: Step 5 is not applied anymore because it failed too often
 		debug!("Fetching auth events");
+		// size firewall
 		Box::pin(self.fetch_auth(
 			origin,
 			room_id,
@@ -130,22 +130,11 @@ pub(super) async fn handle_outlier_pdu(
 		.collect()
 		.await;
 
-	state_res::auth_check(
-		&room_rules,
-		&event,
-		&async |event_id| self.event_fetch(&event_id).await,
-		&async |event_type, state_key| {
-			let target = event_type.with_state_key(state_key);
-			auth_events
-				.iter()
-				.find(|(type_state_key, _)| *type_state_key == target)
-				.map(ref_at!(1))
-				.cloned()
-				.ok_or_else(|| err!(Request(NotFound("state not found"))))
-		},
-	)
-	.inspect_ok(|()| trace!("Validation successful."))
-	.await?;
+	auth_check(&room_rules, &event, &*self.services.timeline, auth_events.as_slice())
+		.await?
+		.into_result()?;
+
+	trace!("Validation successful.");
 
 	// 7. Persist the event as an outlier.
 	self.services

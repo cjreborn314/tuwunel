@@ -1,9 +1,6 @@
 #![cfg(test)]
 
-use std::{
-	env::var, fs::remove_dir_all, net::TcpListener, path::PathBuf, process::id as process_id,
-	time::Duration,
-};
+use std::{fs::remove_dir_all, net::TcpListener, path::PathBuf, time::Duration};
 
 use futures::future::join;
 use serde_json::{Value, json};
@@ -36,18 +33,12 @@ fn timestamp_route_requires_room_access() -> Result {
 	let listener = TcpListener::bind(("127.0.0.1", 0))?;
 	let port = listener.local_addr()?.port();
 
-	let root = var("TMPDIR").unwrap_or_else(|_| "/nvme/target/tmp".into());
-	let db_path = DatabasePath(
-		PathBuf::from(root).join(format!("tuwunel-timestamp-access-{}", process_id())),
-	);
-	let mut args = Args::default_test(&["fresh", "cleanup"]);
+	let db_path = DatabasePath(Args::test_database_path("timestamp-access"));
+	let mut args = Args::default_test(&["fresh", "cleanup"])
+		.with_database_path(&db_path.0)
+		.with_loopback_listener(port);
 
-	args.option.extend([
-		format!("database_path={:?}", db_path.0),
-		"address=[\"127.0.0.1\"]".to_owned(),
-		format!("port={port}"),
-		"listening=true".to_owned(),
-	]);
+	args.option.extend(["listening=true".to_owned()]);
 
 	let runtime = Runtime::new(Some(&args))?;
 	let server = Server::new(Some(&args), Some(&runtime))?;
@@ -102,11 +93,34 @@ async fn exercise(services: &Services, base: &str) -> Result {
 
 	assert_eq!(response.0, 200, "joined room: {}", response.1);
 
-	leave_room(services, base, token, &room_id).await?;
+	// A knock is only a request to join, so a pending one must not keep the
+	// room open to this server once none of its users is joined.
+	let knocker = UserId::parse_with_server_name("knocker", services.globals.server_name())?;
+	let knocker_token = "timestamp-access-knocker-access-token";
+
+	services
+		.users
+		.full_register(Register {
+			user_id: Some(&knocker),
+			..Default::default()
+		})
+		.await?;
+
+	services
+		.users
+		.create_device(&knocker, None, (Some(knocker_token), None), None, None, None)
+		.await?;
+
+	let knock_url = format!("{base}/_matrix/client/v3/knock/{room_id}");
+
+	post(services, &knock_url, knocker_token).await?;
+	let leave_url = format!("{base}/_matrix/client/v3/rooms/{room_id}/leave");
+
+	post(services, &leave_url, token).await?;
 
 	let response = timestamp(services, base, &room_id).await?;
 
-	assert_eq!(response.0, 403, "left room: {}", response.1);
+	assert_eq!(response.0, 403, "left room with a pending knock: {}", response.1);
 
 	let body: Value = serde_json::from_str(&response.1)?;
 
@@ -183,7 +197,13 @@ async fn create_room(services: &Services, base: &str, token: &str) -> Result<Own
 		.default
 		.post(format!("{base}/_matrix/client/v3/createRoom"))
 		.bearer_auth(token)
-		.json(&json!({}))
+		.json(&json!({
+			"initial_state": [{
+				"type": "m.room.join_rules",
+				"state_key": "",
+				"content": { "join_rule": "knock" },
+			}],
+		}))
 		.send()
 		.await?
 		.error_for_status()?
@@ -198,12 +218,12 @@ async fn create_room(services: &Services, base: &str, token: &str) -> Result<Own
 	Ok(room_id.try_into()?)
 }
 
-async fn leave_room(services: &Services, base: &str, token: &str, room_id: &RoomId) -> Result {
+async fn post(services: &Services, url: &str, token: &str) -> Result {
 	services
 		.client
 		.clients
 		.default
-		.post(format!("{base}/_matrix/client/v3/rooms/{room_id}/leave"))
+		.post(url)
 		.bearer_auth(token)
 		.json(&json!({}))
 		.send()

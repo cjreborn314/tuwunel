@@ -7,15 +7,21 @@ use ruma::{
 };
 use serde::{Deserialize, Serialize};
 use tuwunel_core::{
-	Result, debug, err, matrix::PduCount, pdu::PduBuilder, result::LogErr, trace,
+	Result, debug, err,
+	result::LogErr,
+	trace,
 	utils::{
 		future::BoolExt,
 		stream::{ReadyExt, TryReadyExt},
 	},
 	warn,
 };
+use tuwunel_matrix::PduBuilder;
 
 use crate::rooms::timeline::RoomMutexGuard;
+
+#[cfg(test)]
+mod tests;
 
 pub struct Service {
 	services: Arc<crate::services::OnceServices>,
@@ -43,15 +49,15 @@ impl crate::Service for Service {
 impl Service {
 	pub async fn delete_if_empty_local(&self, room_id: &RoomId, state_lock: RoomMutexGuard) {
 		debug_assert!(
-			self.services.config.delete_rooms_after_leave,
-			"Caller must checking if delete_rooms_after_leave configured."
+			self.services.config.rooms.delete_after_leave,
+			"Caller must check whether rooms.delete_after_leave is configured."
 		);
 
 		let has_local_users = self
 			.services
 			.state_cache
 			.local_users_in_room(room_id)
-			.boxed()
+			.boxed() // Unpin for into_future
 			.into_future()
 			.map(|(next, ..)| next.as_ref().is_some());
 
@@ -59,7 +65,7 @@ impl Service {
 			.services
 			.state_cache
 			.local_users_invited_to_room(room_id)
-			.boxed()
+			.boxed() // Unpin for into_future
 			.into_future()
 			.map(|(next, ..)| next.as_ref().is_some());
 
@@ -73,7 +79,7 @@ impl Service {
 		self.services
 			.delete
 			.delete_room(room_id, false, state_lock)
-			.boxed()
+			.boxed() // size firewall
 			.await
 			.expect("unhandled error during room deletion");
 	}
@@ -84,25 +90,6 @@ impl Service {
 		force: bool,
 		state_lock: RoomMutexGuard,
 	) -> Result<ShutdownRoom> {
-		self.delete_room_as(room_id, force, None, state_lock)
-			.await
-	}
-
-	/// Same as [`Self::delete_room`], but when `deleter` is set, also tries to
-	/// clear `m.space.child` links from parent spaces before shutting the room
-	/// down (best-effort; failures are logged and ignored).
-	pub async fn delete_room_as(
-		&self,
-		room_id: &RoomId,
-		force: bool,
-		deleter: Option<&UserId>,
-		state_lock: RoomMutexGuard,
-	) -> Result<ShutdownRoom> {
-		if let Some(deleter) = deleter {
-			self.unlink_from_parent_spaces(room_id, deleter)
-				.await;
-		}
-
 		let summary = self.shutdown_room(room_id, &state_lock).await;
 
 		self.purge_room(room_id, force, &state_lock).await;
@@ -152,14 +139,7 @@ impl Service {
 					.leave(&user_id, room_id, Some("Room Deleted".into()), true, state_lock)
 					.await
 				{
-					| Ok(()) => {
-						// `forget_forced_upon_leave` clears left-state immediately. Restore it
-						// so clients still receive `rooms.leave` on the next /sync (including
-						// the synthetic leave path after the room is purged).
-						self.retain_leave_for_sync(&user_id, room_id)
-							.await;
-						kicked.push(user_id);
-					},
+					| Ok(()) => kicked.push(user_id),
 					| Err(e) => {
 						warn!(%e, "Failed to leave room");
 						failed.push(user_id);
@@ -199,41 +179,17 @@ impl Service {
 		}
 	}
 
-	/// Keep a left-state row so /sync can notify the client the room went away,
-	/// even when `forget_forced_upon_leave` already wiped it.
-	async fn retain_leave_for_sync(&self, user_id: &UserId, room_id: &RoomId) {
-		if self
-			.services
-			.state_cache
-			.is_left(user_id, room_id)
-			.await
-		{
-			return;
-		}
-
-		let count = self.services.globals.next_count();
-		self.services
-			.state_cache
-			.mark_as_left(user_id, room_id, PduCount::Normal(*count));
-	}
-
 	/// Best-effort removal of this room from parent spaces' `m.space.child`
 	/// state. Call **before** locking `room_id` when possible so parent locks
 	/// do not nest under the child lock.
 	pub async fn unlink_from_parent_spaces(&self, room_id: &RoomId, deleter: &UserId) {
-		let parents = self
-			.find_parent_spaces(room_id)
-			.await;
+		let parents = self.find_parent_spaces(room_id).await;
 
 		if parents.is_empty() {
 			return;
 		}
 
-		debug!(
-			?room_id,
-			parents = parents.len(),
-			"Unlinking deleted room from parent spaces"
-		);
+		debug!(?room_id, parents = parents.len(), "Unlinking deleted room from parent spaces");
 
 		let server_user = self.services.globals.server_user.as_ref();
 		let actors: Vec<&UserId> = if deleter == server_user {
@@ -371,10 +327,7 @@ impl Service {
 		self.services
 			.timeline
 			.build_and_append_pdu(
-				PduBuilder::state(
-					child_id.to_string(),
-					&SpaceChildEventContent::new(Vec::new()),
-				),
+				PduBuilder::state(child_id.to_string(), &SpaceChildEventContent::new(Vec::new())),
 				deleter,
 				parent_id,
 				&state_lock,
@@ -426,6 +379,12 @@ impl Service {
 			.await
 			.log_err()
 			.ok();
+
+		debug!("Deleting all the room's soft-fail markers");
+		self.services
+			.pdu_metadata
+			.delete_all_soft_failed_for_room(room_id)
+			.await;
 
 		debug!("Deleting all the room's member counts");
 		self.services

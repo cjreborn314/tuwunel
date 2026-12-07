@@ -1,12 +1,19 @@
+//! User and room account data storage.
+//!
+//! The service stores raw account data events behind monotonic update counters and maintains a
+//! secondary index by room, user, and event type. Its streams expose changes for incremental sync.
+
 mod direct;
 mod push_rules;
 mod room_tags;
+#[cfg(test)]
+mod tests;
 
 use std::sync::Arc;
 
 use futures::{Stream, StreamExt, TryFutureExt, pin_mut};
 use ruma::{
-	RoomId, UserId,
+	OwnedUserId, RoomId, UserId,
 	events::{
 		AnyGlobalAccountDataEvent, AnyRawAccountDataEvent, AnyRoomAccountDataEvent,
 		GlobalAccountDataEventType, RoomAccountDataEventType,
@@ -18,7 +25,7 @@ use serde::Deserialize;
 use serde_json::json;
 use tuwunel_core::{
 	Err, Result, at, err, implement,
-	utils::{ReadyExt, TryReadyExt, result::LogErr, stream::TryIgnore},
+	utils::{MutexMap, ReadyExt, TryReadyExt, result::LogErr, stream::TryIgnore},
 };
 use tuwunel_database::{Deserialized, Handle, Ignore, Interfix, Json, Map};
 
@@ -40,9 +47,23 @@ pub const MAX_RULE_ID_BYTES: usize = 300;
 /// Rule IDs are excluded and bounded separately by [`MAX_RULE_ID_BYTES`].
 pub const MAX_RULE_BYTES: usize = 1024;
 
+/// Stores and queries global and room-scoped account data.
+///
+/// Updates commit the secondary pointer and new event blob in one transaction while retaining
+/// monotonic counters for sync. Typed accessors deserialize the complete account data event
+/// envelope.
 pub struct Service {
 	services: Arc<crate::services::OnceServices>,
 	db: Data,
+	/// Serializes each user's updates and erases, from the first read to the
+	/// commit.
+	///
+	/// A superseded revision is keyed by a count that only the pointer names, so
+	/// replacing it needs that read; skipping orphans on read instead would cost
+	/// every sync. An erase holds the lock across its scans, so no update lands
+	/// between a scan and the commit. An entry lives only while a writer for the
+	/// user holds or awaits the lock.
+	updating: MutexMap<OwnedUserId, ()>,
 }
 
 struct Data {
@@ -58,6 +79,7 @@ impl crate::Service for Service {
 				roomuserdataid_accountdata: args.db["roomuserdataid_accountdata"].clone(),
 				roomusertype_roomuserdataid: args.db["roomusertype_roomuserdataid"].clone(),
 			},
+			updating: MutexMap::new(),
 		}))
 	}
 
@@ -77,8 +99,15 @@ pub fn admits_rule(ruleset: &Ruleset, kind: RuleKind, rule_id: &str) -> bool {
 			|| ruleset.iter().take(MAX_RULES).count() < MAX_RULES)
 }
 
-/// Places one event in the account data of the user and removes the
-/// previous entry.
+/// Stores an account data event and replaces its previous revision.
+///
+/// The input must contain complete `type` and `content` fields. A new global counter value keys the
+/// event blob, secondary pointer, and removal of the superseded blob in one transaction. One user's
+/// updates take turns, so each replaces the revision the previous one stored.
+///
+/// # Panics
+///
+/// Panics when dispatching the global sequence number fails.
 #[implement(Service)]
 pub async fn update(
 	&self,
@@ -91,14 +120,18 @@ pub async fn update(
 		return Err!(Request(InvalidParam("Account data doesn't have all required fields.")));
 	}
 
-	let count = self.services.globals.next_count();
-	let roomuserdataid = (room_id, user_id, *count, &event_type);
+	// Taken before the count, so an update holds no sequence number of its own while it waits.
+	let _updating = self.updating.lock(user_id).await;
+
 	let key = (room_id, user_id, &event_type);
 	let prev = self
 		.db
 		.roomusertype_roomuserdataid
 		.qry(&key)
 		.await;
+
+	let count = self.services.globals.next_count();
+	let roomuserdataid = (room_id, user_id, *count, &event_type);
 
 	let mut txn = self.services.db.txn();
 
@@ -114,9 +147,14 @@ pub async fn update(
 	Ok(())
 }
 
-/// MSC3391: replace the stored event with a tombstone whose content is
-/// `{}`. Delta sync surfaces the empty content so clients can apply the
-/// deletion; initial sync and GET treat the tombstone as not-present.
+/// Replaces an account data event with an MSC3391 tombstone.
+///
+/// Delta sync surfaces the empty content so clients can apply the deletion. Zero-token V3 and V5
+/// sync responses and client account-data GET routes treat the tombstone as absent.
+///
+/// # Panics
+///
+/// Panics when dispatching the global sequence number fails.
 #[implement(Service)]
 pub async fn delete(
 	&self,
@@ -133,7 +171,11 @@ pub async fn delete(
 		.await
 }
 
-/// Searches the room account data for a specific kind.
+/// Searches the global account data for a specific kind.
+///
+/// Global data is stored under no room, so one kind can be held once globally
+/// and once in every room without collision. The record is the whole
+/// `{type, content}` event, so `T` names the event rather than its content.
 #[implement(Service)]
 pub async fn get_global<T>(&self, user_id: &UserId, kind: GlobalAccountDataEventType) -> Result<T>
 where
@@ -144,7 +186,11 @@ where
 		.deserialized()
 }
 
-/// Searches the global account data for a specific kind.
+/// Searches the room account data for a specific kind.
+///
+/// The room scopes the lookup, so one kind may hold different data in each of
+/// them. The record is the whole `{type, content}` event, so `T` names the
+/// event rather than its content.
 #[implement(Service)]
 pub async fn get_room<T>(
 	&self,
@@ -160,6 +206,10 @@ where
 		.deserialized()
 }
 
+/// Loads a stored account data event without deserializing it.
+///
+/// The optional room ID selects room-scoped or global account data. The lookup resolves the
+/// current secondary index entry before borrowing the raw event from storage.
 #[implement(Service)]
 pub async fn get_raw(
 	&self,
@@ -179,7 +229,10 @@ pub async fn get_raw(
 		.await
 }
 
-/// Returns all changes to the account data that happened after `since`.
+/// Streams account data changes after a counter value.
+///
+/// The optional upper bound is inclusive. Cursor and decoding failures are logged and omitted from
+/// this convenience stream.
 #[implement(Service)]
 pub fn changes_since<'a>(
 	&'a self,
@@ -228,12 +281,21 @@ pub fn changes_since_fallible<'a>(
 		})
 }
 
-/// MSC4025: erase all account data for a user in the given namespace
-/// (global if `room_id` is `None`, otherwise a single room). Mirrors
-/// `threads::delete_all_rooms_threads`: prefix-scan the keys and
-/// remove each.
+/// Erases a user's account data within one MSC4025 namespace.
+///
+/// An absent room selects global data, while a room selects only that room's data. Rows yielded
+/// successfully from both prefix scans are deleted together; scan errors are skipped. The user's
+/// update lock spans the scans and the commit, so an update lands wholly before or after the
+/// erase.
 #[implement(Service)]
 pub async fn erase_user(&self, user_id: &UserId, room_id: Option<&RoomId>) {
+	let _updating = self.updating.lock(user_id).await;
+
+	self.erase_rows(user_id, room_id).await;
+}
+
+#[implement(Service)]
+async fn erase_rows(&self, user_id: &UserId, room_id: Option<&RoomId>) {
 	let prefix = (room_id, user_id, Interfix);
 	let mut txn = self.services.db.txn();
 
@@ -254,7 +316,10 @@ pub async fn erase_user(&self, user_id: &UserId, room_id: Option<&RoomId>) {
 	txn.execute();
 }
 
-/// Returns all changes to the account data that happened after `since`.
+/// Returns the latest account data counter at or below an optional bound.
+///
+/// The lookup is scoped to one user and either global data or a single room. An empty scope produces
+/// a not-found request error.
 #[implement(Service)]
 pub async fn last_count<'a>(
 	&'a self,

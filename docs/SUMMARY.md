@@ -6,6 +6,7 @@
 
 - [Introduction](introduction.md)
 - [Deployment](deploying.md)
+  - [Migration](migrating.md)
   - [Configuration](configuration.md)
     - [Examples](configuration/examples.md)
     - [Regeneration](configuration/regeneration.md)
@@ -16,6 +17,7 @@
     - [Reverse Proxy - Nginx](deploying/reverse-proxy-nginx.md)
     - [Reverse Proxy - Traefik](deploying/reverse-proxy-traefik.md)
     - [Example: root domain delegation](deploying/root-domain-delegation.md)
+  - [Alpine Linux](deploying/alpine.md)
   - [Arch Linux](deploying/arch-linux.md)
   - [Debian](deploying/debian.md)
   - [FreeBSD](deploying/freebsd.md)
@@ -27,6 +29,7 @@
     - [Docker](deploying/docker.md)
     - [Podman](deploying/podman-systemd.md)
     - [Kubernetes](deploying/kubernetes.md)
+    - [Security profiles and limits](deploying/container-security.md)
 
 # Operation
 
@@ -41,6 +44,7 @@
     - [Authentik](authentication/providers/authentik.md)
     - [Keycloak](authentication/providers/keycloak.md)
     - [Matrix Authentication Service](authentication/providers/mas.md)
+  - [Migrating Databases](authentication/migrating.md)
 - [Multimedia and Storage](media.md)
   - [Storage Providers](media/storage.md)
   - [URL Previews](media/url-previews.md)
@@ -54,6 +58,7 @@
 
 # Servicing
 
+- [Backup and Recovery](backups.md)
 - [Maintenance](maintenance.md)
 - [Troubleshooting](troubleshooting.md)
 
@@ -68,12 +73,14 @@
     - [Complement Interoperability](development/compliance/complement-interop.md)
     - [Complemau Results](development/compliance/complemau.md)
     - [Synapse Admin API](development/compliance/synapse-admin.md)
+  - [Build Features](development/build-features.md)
   - [Testing and Delivery](development/testing.md)
     - [Docker Builder](development/testing/bake.md)
     - [Matrix Selectors](development/testing/matrix.md)
     - [Benchmarks and Performance](development/testing/performance.md)
     - [Pipeline Phases](development/testing/pipeline.md)
     - [Complement Testing](development/testing/complement.md)
+  - [Nix Binary Cache](development/nix.md)
   - [Hot Reloading ("Live" Development)](development/hot_reload.md)
   - [RISC-V](development/riscv.md)
   - [32-bit ARM](development/arm32.md)

@@ -1,15 +1,23 @@
-use futures::FutureExt;
+use futures::{FutureExt, future::join};
 use ruma::{
 	OwnedServerName, RoomId, UserId,
 	api::{
 		error::ErrorKind,
 		federation::membership::{RawStrippedState, create_invite},
 	},
-	events::room::member::{MembershipState, RoomMemberEventContent},
+	events::{
+		invite_permission_config::InvitePermission,
+		room::{
+			join_rules::JoinRule,
+			member::{MembershipState, RoomMemberEventContent},
+		},
+	},
 };
 use tuwunel_core::{
-	Err, Result, at, err, implement, matrix::event::gen_event_id_canonical_json, pdu::PduBuilder,
+	Err, Result, at, err, implement,
+	utils::future::{ReadyBoolExt, and4},
 };
+use tuwunel_matrix::{event::gen_event_id_canonical_json, pdu::PduBuilder};
 
 use super::Service;
 
@@ -29,15 +37,61 @@ pub async fn invite(
 ) -> Result {
 	if self.services.globals.user_is_local(user_id) {
 		self.local_invite(sender_user, user_id, room_id, reason, is_direct)
-			.boxed()
 			.await?;
 	} else {
 		self.remote_invite(sender_user, user_id, room_id, reason, is_direct)
-			.boxed()
+			.boxed() // cold arm
 			.await?;
 	}
 
 	Ok(())
+}
+
+/// Reports whether a user must be invited before joining a room.
+///
+/// True when this server is in the room, the user is neither joined nor
+/// invited, and the join rule would refuse the user uninvited: a public rule
+/// admits anyone, and a restricted rule admits members of the rooms it
+/// allows. When this server is not in the room its view of the join rule may
+/// be stale or absent, so the remote join is left to decide.
+#[implement(Service)]
+pub async fn join_needs_invite(&self, room_id: &RoomId, user_id: &UserId) -> bool {
+	let server_in_room = self
+		.services
+		.state_cache
+		.server_in_room(self.services.globals.server_name(), room_id);
+
+	let joined = self
+		.services
+		.state_cache
+		.is_joined(user_id, room_id);
+
+	let invited = self
+		.services
+		.state_cache
+		.is_invited(user_id, room_id);
+
+	let admitted = self
+		.services
+		.state_accessor
+		.get_join_rules(room_id)
+		.then(async |rule| self.admits_uninvited(&rule, user_id).await);
+
+	// and4 polls in order, so a point read refusing at once spares the join-rule reads.
+	and4(server_in_room, joined.is_false(), invited.is_false(), admitted.is_false()).await
+}
+
+#[implement(Service)]
+async fn admits_uninvited(&self, rule: &JoinRule, user_id: &UserId) -> bool {
+	match rule {
+		| JoinRule::Public => true,
+		| JoinRule::Restricted(_) | JoinRule::KnockRestricted(_) =>
+			self.services
+				.state_cache
+				.is_joined_any(user_id, rule.allowed_room_ids())
+				.await,
+		| _ => false,
+	}
 }
 
 #[implement(Service)]
@@ -53,33 +107,27 @@ async fn remote_invite(
 	let (pdu, pdu_json, invite_room_state, room_version_id) = {
 		let state_lock = self.services.state.mutex.lock(room_id).await;
 
-		let mut content = RoomMemberEventContent {
-			is_direct,
-			reason: reason.cloned(),
-			..RoomMemberEventContent::new(MembershipState::Invite)
-		};
-
-		self.services
+		let content = self
+			.services
 			.profile
-			.fill_profile_data(user_id, &mut content)
+			.fill_content(user_id, RoomMemberEventContent {
+				is_direct,
+				reason: reason.cloned(),
+				..RoomMemberEventContent::new(MembershipState::Invite)
+			})
 			.await;
 
-		let (pdu, pdu_json) = self
-			.services
-			.timeline
-			.create_hash_and_sign_event(
-				PduBuilder::state(user_id.to_string(), &content),
-				sender_user,
-				room_id,
-				&state_lock,
-			)
-			.await?;
+		let event = self.services.timeline.create_hash_and_sign_event(
+			PduBuilder::state(user_id.to_string(), &content),
+			sender_user,
+			room_id,
+			&state_lock,
+		);
 
-		let room_version_id = self
-			.services
-			.state
-			.get_room_version(room_id)
-			.await?;
+		let room_version_id = self.services.state.get_room_version(room_id);
+		let (event, room_version_id) = join(event, room_version_id).await;
+		let (pdu, pdu_json) = event?;
+		let room_version_id = room_version_id?;
 
 		let invite_room_state = self
 			.services
@@ -92,6 +140,19 @@ async fn remote_invite(
 		(pdu, pdu_json, invite_room_state, room_version_id)
 	};
 
+	let event = self
+		.services
+		.federation
+		.format_pdu_into(pdu_json.clone(), Some(&room_version_id));
+
+	let via = self
+		.services
+		.state_cache
+		.servers_route_via(room_id)
+		.map(Result::ok);
+
+	let (event, via) = join(event, via).await;
+
 	let response = self
 		.services
 		.federation
@@ -99,21 +160,12 @@ async fn remote_invite(
 			room_id: room_id.to_owned(),
 			event_id: (*pdu.event_id).to_owned(),
 			room_version: room_version_id.clone(),
-			event: self
-				.services
-				.federation
-				.format_pdu_into(pdu_json.clone(), Some(&room_version_id))
-				.await,
+			event,
 			invite_room_state: invite_room_state
 				.into_iter()
 				.map(RawStrippedState::Pdu)
 				.collect(),
-			via: self
-				.services
-				.state_cache
-				.servers_route_via(room_id)
-				.await
-				.ok(),
+			via,
 		})
 		.await
 		.map_err(|e| match e.kind() {
@@ -182,16 +234,24 @@ async fn local_invite(
 	reason: Option<&String>,
 	is_direct: bool,
 ) -> Result {
-	if self.services.users.invites_blocked(user_id).await {
-		return Err!(Request(InviteBlocked("{user_id} has blocked invites.")));
-	}
+	let blocked = self
+		.services
+		.users
+		.invite_permission(sender_user, user_id)
+		.map(|permission| permission.eq(&InvitePermission::Block));
 
-	if !self
+	let joined = self
 		.services
 		.state_cache
-		.is_joined(sender_user, room_id)
-		.await
-	{
+		.is_joined(sender_user, room_id);
+
+	let (blocked, joined) = join(blocked, joined).await;
+
+	if blocked {
+		return Err!(Request(InviteBlocked("{user_id} has blocked this invite.")));
+	}
+
+	if !joined {
 		return Err!(Request(Forbidden(
 			"You must be joined in the room you are trying to invite from."
 		)));
@@ -199,15 +259,14 @@ async fn local_invite(
 
 	let state_lock = self.services.state.mutex.lock(room_id).await;
 
-	let mut content = RoomMemberEventContent {
-		is_direct,
-		reason: reason.cloned(),
-		..RoomMemberEventContent::new(MembershipState::Invite)
-	};
-
-	self.services
+	let content = self
+		.services
 		.profile
-		.fill_profile_data(user_id, &mut content)
+		.fill_content(user_id, RoomMemberEventContent {
+			is_direct,
+			reason: reason.cloned(),
+			..RoomMemberEventContent::new(MembershipState::Invite)
+		})
 		.await;
 
 	self.services

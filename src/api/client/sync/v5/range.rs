@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, mem::take};
+use std::{collections::BTreeMap, iter::empty, mem::take};
 
 use futures::{FutureExt, StreamExt, TryFutureExt, TryStreamExt, future::try_join4};
 use ruma::{
@@ -14,11 +14,12 @@ use ruma::{
 use tokio::sync::OnceCell;
 use tuwunel_core::{
 	Error, Result, at, err, error, extract_variant, implement,
+	result::NotFound,
 	utils::{BoolExt, IterStream, TryReadyExt, stream::BroadbandExt},
 };
 use tuwunel_service::{
 	rooms::read_receipt::{PrivateReadEvents, pack_receipts_fallible},
-	sync::Connection,
+	sync::{Connection, DeliveredConfig, Room, RoomUpdate},
 };
 
 use super::{
@@ -26,10 +27,11 @@ use super::{
 	rooms::{
 		Failure as RoomFailure,
 		Failure::{Payload as PayloadFailure, Timeline as TimelineFailure},
-		handle_room,
+		RoomDetails, handle_room, membership_allows_required_state, merged_room_details,
+		room_config,
 	},
 };
-use crate::client::is_empty_account_data_event;
+use crate::is_empty_account_data_event;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Domain {
@@ -63,6 +65,7 @@ impl From<RoomFailure> for Failure {
 #[derive(Debug)]
 struct CompleteRange {
 	payload: Option<response::Room>,
+	config: Option<DeliveredConfig>,
 	receipts: Option<Raw<SyncReceiptEvent>>,
 	account_data: Vec<Raw<AnyRoomAccountDataEvent>>,
 }
@@ -73,8 +76,17 @@ pub(super) struct Results {
 }
 
 #[implement(Results)]
-pub(super) fn keys(&self) -> impl Iterator<Item = &RoomId> {
-	self.ranges.keys().map(AsRef::as_ref)
+pub(super) fn room_updates(&mut self) -> impl Iterator<Item = RoomUpdate<'_>> {
+	self.ranges
+		.iter_mut()
+		.map(|(room_id, range)| (room_id.as_ref(), range.config.take()))
+}
+
+#[implement(Results)]
+pub(super) fn payload(&self, room_id: &RoomId) -> Option<&response::Room> {
+	self.ranges
+		.get(room_id)
+		.and_then(|range| range.payload.as_ref())
 }
 
 #[implement(Results)]
@@ -118,23 +130,22 @@ pub(super) async fn collect(
 	window: &Window,
 ) -> Results {
 	let ignored = OnceCell::new();
+	let empty_room = Room::default();
 	let ranges = window
 		.iter()
 		.stream()
 		.broad_filter_map(async |(room_id, window_room)| {
-			let roomsince = conn
-				.rooms
-				.get(room_id)
-				.map(|room| room.roomsince)
-				.unwrap_or_default();
+			let room = conn.rooms.get(room_id).unwrap_or(&empty_room);
 
-			match collect_room(sync_info, conn, window_room, roomsince, &ignored).await {
+			let room_details = merged_room_details(conn, &window_room.lists, room_id);
+
+			match collect_room(sync_info, conn, window_room, room, room_details, &ignored).await {
 				| Ok(range) => Some((room_id.clone(), range)),
 				| Err(Failure { domain, error }) => {
 					error!(
 						%room_id,
 						?domain,
-						roomsince,
+						roomsince = room.roomsince,
 						next_batch = conn.next_batch,
 						%error,
 						"sliding sync range failed"
@@ -153,30 +164,64 @@ async fn collect_room(
 	sync_info: SyncInfo<'_>,
 	conn: &Connection,
 	window_room: &WindowRoom,
-	roomsince: u64,
+	room: &Room,
+	room_details: RoomDetails,
 	ignored: &OnceCell<Option<IgnoredUserListEvent>>,
 ) -> Result<CompleteRange, Failure> {
 	let room_id = &window_room.room_id;
+	let (config_hash, required_state) = room_config(&room_details);
+	let config_changed = room.config_hash != config_hash;
+	let payload_is_fresh = window_room.payload_is_fresh(room.roomsince) || config_changed;
 
-	let payload = window_room
-		.payload_is_fresh(roomsince)
-		.then_async(|| handle_room(sync_info, conn, window_room, roomsince))
+	let delivery = payload_is_fresh
+		.then_async(|| {
+			handle_room(sync_info, conn, window_room, room, config_changed, room_details)
+		})
 		.map(Option::transpose)
 		.map_err(Failure::from);
 
-	let public_receipts = public_receipts(sync_info, conn, room_id, roomsince, ignored)
+	if window_room.forgotten {
+		let (payload, state_read) = delivery.map_ok(Option::unzip).await?;
+		let (shortstatehash, unread_state) = state_read.unwrap_or_default();
+		let shortstatehash = shortstatehash.unwrap_or(room.shortstatehash);
+
+		return assemble(
+			payload,
+			empty(),
+			PrivateReadEvents::new(),
+			Vec::new(),
+			(config_hash, Default::default(), shortstatehash, unread_state),
+		);
+	}
+
+	let public_receipts = public_receipts(sync_info, conn, room_id, room.roomsince, ignored)
 		.map_err(|error| Failure::new(Domain::PublicReceipt, error));
 
-	let private_receipts = private_receipts(sync_info, conn, room_id, roomsince)
+	let private_receipts = private_receipts(sync_info, conn, room_id, room.roomsince)
 		.map_err(|error| Failure::new(Domain::PrivateRead, error));
 
-	let account_data = room_account_data(sync_info, conn, room_id, roomsince)
+	let account_data = room_account_data(sync_info, conn, room_id, room.roomsince)
 		.map_err(|error| Failure::new(Domain::RoomAccountData, error));
 
-	let (payload, public_receipts, private_receipts, account_data) =
-		try_join4(payload, public_receipts, private_receipts, account_data).await?;
+	let (delivery, public_receipts, private_receipts, account_data) =
+		try_join4(delivery, public_receipts, private_receipts, account_data).await?;
 
-	assemble(payload, public_receipts, private_receipts, account_data)
+	let required_state = membership_allows_required_state(window_room.membership.as_ref())
+		.then_some(required_state)
+		.unwrap_or_default();
+
+	// Without freshly read state, the range keeps the snapshot recorded at its last delivery.
+	let (payload, state_read) = delivery.unzip();
+	let (shortstatehash, unread_state) = state_read.unwrap_or_default();
+	let shortstatehash = shortstatehash.unwrap_or(room.shortstatehash);
+
+	assemble(
+		payload,
+		public_receipts,
+		private_receipts,
+		account_data,
+		(config_hash, required_state, shortstatehash, unread_state),
+	)
 }
 
 async fn public_receipts(
@@ -200,8 +245,7 @@ async fn public_receipts(
 					.account_data
 					.get_global(sender_user, GlobalAccountDataEventType::IgnoredUserList)
 					.await
-					.map(Some)
-					.or_else(|error| error.is_not_found().then_some(None).ok_or(error))
+					.optional()
 			})
 			.await?;
 
@@ -261,6 +305,7 @@ fn assemble<PublicReceipts>(
 	public_receipts: PublicReceipts,
 	private_receipts: PrivateReadEvents,
 	account_data: Vec<Raw<AnyRoomAccountDataEvent>>,
+	config: DeliveredConfig,
 ) -> Result<CompleteRange, Failure>
 where
 	PublicReceipts: Iterator<Item = Raw<AnySyncEphemeralRoomEvent>>,
@@ -273,11 +318,15 @@ where
 		.transpose()
 		.map_err(|error| Failure::new(Domain::ReceiptSerialization, error))?;
 
-	Ok(CompleteRange { payload, receipts, account_data })
+	let config = payload.as_ref().map(|_| config);
+
+	Ok(CompleteRange { payload, config, receipts, account_data })
 }
 
 #[cfg(test)]
 mod tests {
+	use std::iter::once;
+
 	use ruma::{api::client::sync::sync_events::v5::response::Room as ResponseRoom, room_id};
 	use serde_json::{json, value::to_raw_value};
 
@@ -295,6 +344,7 @@ mod tests {
 			vec![malformed].into_iter(),
 			PrivateReadEvents::new(),
 			Vec::new(),
+			(7, once(11).collect(), 13, Default::default()),
 		);
 
 		let error = range.expect_err("malformed receipt must fail the complete range");
@@ -310,11 +360,17 @@ mod tests {
 	#[test]
 	fn extension_only_range_commits_without_a_room_payload() {
 		let room_id = room_id!("!extension-only:example.com");
-		let range = assemble(None, Vec::new().into_iter(), PrivateReadEvents::new(), Vec::new());
+		let range = assemble(
+			None,
+			Vec::new().into_iter(),
+			PrivateReadEvents::new(),
+			Vec::new(),
+			(7, once(11).collect(), 13, Default::default()),
+		);
 
-		let range = publish(room_id, range);
+		let mut range = publish(room_id, range); // room_updates consumes the configuration.
 
-		assert_eq!(range.keys().collect::<Vec<_>>(), [room_id]);
+		assert_eq!(range.room_updates().collect::<Vec<_>>(), [(room_id, None)]);
 		assert!(range.into_payloads().is_empty());
 	}
 
@@ -332,6 +388,7 @@ mod tests {
 
 		let range = CompleteRange {
 			payload: None,
+			config: None,
 			receipts: Some(receipt),
 			account_data: vec![account_data],
 		};

@@ -1,18 +1,31 @@
-use std::{borrow::Borrow, collections::HashMap, sync::Arc};
+use std::{
+	borrow::Borrow,
+	collections::HashMap,
+	sync::{
+		Arc,
+		atomic::{AtomicBool, Ordering},
+	},
+};
 
 use futures::{FutureExt, Stream, StreamExt, TryFutureExt, TryStreamExt};
-use ruma::{OwnedEventId, RoomId, RoomVersionId};
+use ruma::{EventId, OwnedEventId, RoomId, RoomVersionId};
+use serde::Deserialize;
 use tuwunel_core::{
-	Result, err, implement,
-	matrix::room_version,
-	trace,
+	Err, Result, err, error, implement, trace,
 	utils::stream::{IterStream, ReadyExt, TryWidebandExt, WidebandExt},
 };
-
-use crate::rooms::{
-	state_compressor::CompressedState,
-	state_res::{self, AuthSet, StateMap},
+use tuwunel_matrix::{
+	room::state::resolution::{AuthSet, FetchEvent, StateMap, resolve},
+	room_version::rules,
 };
+
+use crate::rooms::{state_compressor::CompressedState, timeline};
+
+#[derive(Clone, Copy)]
+struct Strict<'a> {
+	timeline: &'a timeline::Service,
+	complete: Option<&'a AtomicBool>,
+}
 
 #[implement(super::Service)]
 #[tracing::instrument(
@@ -50,8 +63,8 @@ pub async fn resolve_state(
 		.iter()
 		.try_stream()
 		.wide_and_then(|state| {
-			// The chain walk dedups short ids and maps them injectively, so
-			// the collected ids are distinct as `from_distinct` requires.
+			// The chain walk dedups short ids, so these are distinct unless a damaged
+			// short-id mapping repeats one, which the auth difference counts once.
 			self.services
 				.auth_chain
 				.event_ids_iter(room_id, room_version, state.values().map(Borrow::borrow))
@@ -76,7 +89,7 @@ pub async fn resolve_state(
 
 	trace!("Resolving state");
 	let state = self
-		.state_resolution(room_id, room_version, fork_states, auth_chains)
+		.state_resolution(room_id, room_version, fork_states, auth_chains, None)
 		.await?;
 
 	trace!("State resolution done.");
@@ -115,19 +128,63 @@ pub(super) async fn state_resolution<StateSets, AuthSets>(
 	room_version: &RoomVersionId,
 	state_sets: StateSets,
 	auth_chains: AuthSets,
+	complete: Option<&AtomicBool>,
 ) -> Result<StateMap<OwnedEventId>>
 where
 	StateSets: Stream<Item = StateMap<OwnedEventId>> + Send,
 	AuthSets: Stream<Item = AuthSet<OwnedEventId>> + Send,
 {
-	state_res::resolve(
-		&room_version::rules(room_version)?,
-		state_sets,
-		auth_chains,
-		&async |event_id: OwnedEventId| self.event_fetch(&event_id).await,
-		&async |event_id: OwnedEventId| self.event_exists(&event_id).await,
-		self.services.server.config.hydra_backports,
-	)
-	.map_err(|e| err!(error!("State resolution failed: {e:?}")))
-	.await
+	let fetch = Strict {
+		timeline: &self.services.timeline,
+		complete,
+	};
+
+	let rules = rules(room_version)?;
+	let hydra_backports = self
+		.services
+		.server
+		.config
+		.compatibility
+		.hydra_backports;
+
+	resolve(&rules, state_sets, auth_chains, fetch, hydra_backports)
+		.inspect_err(|error| {
+			if let Some(complete) = complete {
+				complete.store(false, Ordering::Relaxed);
+			}
+
+			error!(?error, "State resolution failed.");
+		})
+		.await
+}
+
+impl FetchEvent for Strict<'_> {
+	async fn get<T>(self, event_id: &EventId) -> Result<T>
+	where
+		T: for<'de> Deserialize<'de> + Send,
+	{
+		FetchEvent::get(self.timeline, event_id)
+			.map_err(|error| match self.complete.filter(|_| error.is_not_found()) {
+				| None => error,
+				| Some(complete) => {
+					complete.store(false, Ordering::Relaxed);
+
+					err!(Database("State resolution references missing event {event_id}."))
+				},
+			})
+			.await
+	}
+
+	async fn exists(self, event_id: &EventId) -> Result<bool> {
+		let found = FetchEvent::exists(self.timeline, event_id).await?;
+
+		match self.complete.filter(|_| !found) {
+			| None => Ok(found),
+			| Some(complete) => {
+				complete.store(false, Ordering::Relaxed);
+
+				Err!(Database("State resolution references missing event {event_id}."))
+			},
+		}
+	}
 }

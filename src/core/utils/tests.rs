@@ -1,17 +1,40 @@
 use std::{
+	future::Ready,
 	panic::{AssertUnwindSafe, catch_unwind},
+	pin::Pin,
 	sync::{
 		Arc,
 		atomic::{AtomicBool, Ordering},
 	},
 	task::{Context, Waker},
+	time::Duration,
 };
 
+use futures::{
+	StreamExt,
+	future::{OptionFuture, ready, try_join},
+};
+use itertools::Itertools;
+use tokio::{spawn, sync::Barrier};
+use url::Url;
+
 use crate::{
-	Error, Result,
+	Error, Result, checked,
 	utils::{
-		self, MutexMap, math::usize_from_f64, two_phase_counter::Counter,
-		url::hostname_matches_domain,
+		IterStream, MutexMap, budget,
+		debug::str_truncated,
+		future::OptionFutureExt,
+		increment,
+		math::usize_from_f64,
+		set::{
+			difference_sorted_stream2, intersection, intersection_sorted,
+			intersection_sorted_stream2,
+		},
+		stream::TryTools,
+		sys::page_size,
+		time::pretty,
+		two_phase_counter::Counter,
+		url::{hostname_matches_domain, is_loopback},
 	},
 };
 
@@ -19,8 +42,9 @@ type CounterCallback = Box<dyn Fn(u64) -> Result + Send + Sync>;
 
 #[test]
 fn increment_none() {
-	let bytes: [u8; 8] = utils::increment(None);
+	let bytes: [u8; 8] = increment(None);
 	let res = u64::from_be_bytes(bytes);
+
 	assert_eq!(res, 1);
 }
 
@@ -28,8 +52,9 @@ fn increment_none() {
 fn increment_fault() {
 	let start: u8 = 127;
 	let bytes: [u8; 1] = start.to_be_bytes();
-	let bytes: [u8; 8] = utils::increment(Some(&bytes));
+	let bytes: [u8; 8] = increment(Some(&bytes));
 	let res = u64::from_be_bytes(bytes);
+
 	assert_eq!(res, 1);
 }
 
@@ -37,8 +62,9 @@ fn increment_fault() {
 fn increment_norm() {
 	let start: u64 = 1_234_567;
 	let bytes: [u8; 8] = start.to_be_bytes();
-	let bytes: [u8; 8] = utils::increment(Some(&bytes));
+	let bytes: [u8; 8] = increment(Some(&bytes));
 	let res = u64::from_be_bytes(bytes);
+
 	assert_eq!(res, 1_234_568);
 }
 
@@ -46,15 +72,14 @@ fn increment_norm() {
 fn increment_wrap() {
 	let start = u64::MAX;
 	let bytes: [u8; 8] = start.to_be_bytes();
-	let bytes: [u8; 8] = utils::increment(Some(&bytes));
+	let bytes: [u8; 8] = increment(Some(&bytes));
 	let res = u64::from_be_bytes(bytes);
+
 	assert_eq!(res, 0);
 }
 
 #[test]
 fn checked_add() {
-	use crate::checked;
-
 	let a = 1234;
 	let res = checked!(a + 1).unwrap();
 	assert_eq!(res, 1235);
@@ -63,8 +88,6 @@ fn checked_add() {
 #[test]
 #[should_panic(expected = "overflow")]
 fn checked_add_overflow() {
-	use crate::checked;
-
 	let a = u64::MAX;
 	let res = checked!(a + 1).expect("overflow");
 	assert_eq!(res, 0);
@@ -95,6 +118,33 @@ fn usize_from_f64_enforces_exclusive_bound() {
 	assert!(matches!(usize_from_f64(bound.next_up()), Err(Error::Arithmetic(_))));
 }
 
+#[test]
+fn pretty_zero_pads_the_fraction() {
+	assert_eq!(pretty(Duration::from_secs(12 * 60 + 3)), "12.05 minutes");
+}
+
+#[test]
+fn pretty_bounds_subsecond_fractions() {
+	assert_eq!(pretty(Duration::from_micros(1_500)), "1.50 milliseconds");
+	assert_eq!(pretty(Duration::from_nanos(2_250)), "2.25 microseconds");
+	assert_eq!(pretty(Duration::from_millis(250)), "250.00 milliseconds");
+	assert_eq!(pretty(Duration::from_micros(2)), "2.00 microseconds");
+	assert_eq!(pretty(Duration::from_micros(999)), "999.00 microseconds");
+	assert_eq!(pretty(Duration::from_millis(1)), "1.00 milliseconds");
+	assert_eq!(pretty(Duration::from_millis(999)), "999.00 milliseconds");
+	assert_eq!(pretty(Duration::from_secs(1)), "1.00 seconds");
+}
+
+#[test]
+fn str_truncated_rounds_inside_middle_scalar() {
+	assert_eq!(format!("{:?}", str_truncated("aéz", 2)), "\"aé\"...");
+}
+
+#[test]
+fn str_truncated_rounds_inside_final_scalar() {
+	assert_eq!(format!("{:?}", str_truncated("aé", 2)), "\"aé\"...");
+}
+
 #[tokio::test]
 async fn mutex_map_cleanup() {
 	let map = MutexMap::<String, ()>::new();
@@ -108,10 +158,6 @@ async fn mutex_map_cleanup() {
 
 #[tokio::test]
 async fn mutex_map_contend() {
-	use std::sync::Arc;
-
-	use tokio::sync::Barrier;
-
 	let map = Arc::new(MutexMap::<String, ()>::new());
 	let seq = Arc::new([Barrier::new(2), Barrier::new(2)]);
 	let str = "foo".to_owned();
@@ -119,8 +165,9 @@ async fn mutex_map_contend() {
 	let seq_ = seq.clone();
 	let map_ = map.clone();
 	let str_ = str.clone();
-	let join_a = tokio::spawn(async move {
+	let join_a = spawn(async move {
 		let _lock = map_.lock(&str_).await;
+
 		assert!(!map_.is_empty(), "A0 must not be empty");
 		seq_[0].wait().await;
 		assert!(map_.contains(&str_), "A1 must contain key");
@@ -129,8 +176,9 @@ async fn mutex_map_contend() {
 	let seq_ = seq.clone();
 	let map_ = map.clone();
 	let str_ = str.clone();
-	let join_b = tokio::spawn(async move {
+	let join_b = spawn(async move {
 		let _lock = map_.lock(&str_).await;
+
 		assert!(!map_.is_empty(), "B0 must not be empty");
 		seq_[1].wait().await;
 		assert!(map_.contains(&str_), "B1 must contain key");
@@ -140,7 +188,7 @@ async fn mutex_map_contend() {
 	assert!(map.contains(&str), "Must contain key");
 	seq[1].wait().await;
 
-	tokio::try_join!(join_b, join_a).expect("joined");
+	try_join(join_b, join_a).await.expect("joined");
 	assert!(map.is_empty(), "Must be empty");
 }
 
@@ -149,13 +197,79 @@ async fn mutex_map_cancel() {
 	let map = MutexMap::<String, ()>::new();
 
 	let lock = map.lock("foo").await;
-	let mut contend = Box::pin(map.lock("foo"));
-	let mut cx = Context::from_waker(Waker::noop());
-
-	assert!(contend.as_mut().poll(&mut cx).is_pending(), "must contend");
+	let contender = poll_pending(map.lock("foo")).expect("must contend");
 
 	drop(lock);
-	drop(contend);
+	drop(contender);
+	assert!(map.is_empty(), "map must be empty");
+}
+
+fn poll_pending<F: Future>(future: F) -> Option<Pin<Box<F>>> {
+	let mut future = Box::pin(future); // pinned for the poll, owned for the caller's drop
+
+	future
+		.as_mut()
+		.poll(&mut Context::from_waker(Waker::noop()))
+		.is_pending()
+		.then_some(future)
+}
+
+#[tokio::test]
+async fn mutex_map_keys() {
+	let map = MutexMap::<String, ()>::new();
+	let sorted_keys = || map.keys().sorted_unstable().collect::<Vec<_>>();
+
+	let foo = map.lock("foo").await;
+	let bar = map.lock("bar").await;
+	let contender = poll_pending(map.lock("foo")).expect("must contend");
+
+	assert_eq!(sorted_keys(), ["bar", "foo"], "a contended key must be listed once");
+	assert_eq!(map.keys().len(), map.len(), "the copy must count each entry once");
+
+	drop(foo);
+	assert_eq!(sorted_keys(), ["bar", "foo"], "a key with a contender must stay listed");
+	assert!(map.try_lock("foo").is_err(), "the contender must own the released key");
+
+	drop(contender);
+	assert_eq!(sorted_keys(), ["bar"], "a dropped contender must release its key");
+
+	drop(bar);
+	assert_eq!(map.keys().len(), 0, "an empty map must list no keys");
+}
+
+#[tokio::test]
+async fn mutex_map_lock_all_locks_each_key_once() {
+	let map = MutexMap::<String, ()>::new();
+	let keys = ["foo", "bar", "foo"].map(str::to_owned);
+
+	let all = poll_pending(map.lock_all::<_, Vec<_>>(keys));
+
+	assert!(all.is_none(), "a repeated key must not wait for itself");
+
+	let guards: Vec<_> = map
+		.lock_all(["foo", "bar"].map(str::to_owned))
+		.await;
+
+	assert_eq!(guards.len(), 2, "each key must be locked once");
+	assert!(map.try_lock("foo").is_err(), "foo must be held");
+	assert!(map.try_lock("bar").is_err(), "bar must be held");
+
+	drop(guards);
+	assert!(map.is_empty(), "map must be empty");
+}
+
+#[tokio::test]
+async fn mutex_map_lock_all_takes_keys_in_order() {
+	let map = MutexMap::<String, ()>::new();
+
+	let foo = map.lock("foo").await;
+	let all = poll_pending(map.lock_all::<_, Vec<_>>(["foo", "bar"].map(str::to_owned)))
+		.expect("must wait for foo");
+
+	assert!(map.try_lock("bar").is_err(), "bar must be taken before foo");
+
+	drop(foo);
+	assert_eq!(all.await.len(), 2, "both keys must be locked");
 	assert!(map.is_empty(), "map must be empty");
 }
 
@@ -173,8 +287,6 @@ async fn mutex_map_try_cleanup() {
 
 #[test]
 fn set_intersection_none() {
-	use utils::set::intersection;
-
 	let a: [&str; 0] = [];
 	let b: [&str; 0] = [];
 	let i = [a.iter(), b.iter()];
@@ -203,8 +315,6 @@ fn set_intersection_none() {
 #[test]
 #[expect(clippy::iter_on_single_items, clippy::many_single_char_names)]
 fn set_intersection_all() {
-	use utils::set::intersection;
-
 	let a = ["foo"];
 	let b = ["foo"];
 	let i = [a.iter(), b.iter()];
@@ -231,8 +341,6 @@ fn set_intersection_all() {
 #[test]
 #[expect(clippy::iter_on_single_items, clippy::many_single_char_names)]
 fn set_intersection_some() {
-	use utils::set::intersection;
-
 	let a = ["foo"];
 	let b = ["bar", "foo"];
 	let i = [a.iter(), b.iter()];
@@ -253,8 +361,6 @@ fn set_intersection_some() {
 #[test]
 #[expect(clippy::iter_on_single_items, clippy::many_single_char_names)]
 fn set_intersection_sorted_some() {
-	use utils::set::intersection_sorted;
-
 	let a = ["bar"];
 	let b = ["bar", "foo"];
 	let i = [a.iter(), b.iter()];
@@ -275,8 +381,6 @@ fn set_intersection_sorted_some() {
 #[test]
 #[expect(clippy::iter_on_single_items, clippy::many_single_char_names)]
 fn set_intersection_sorted_all() {
-	use utils::set::intersection_sorted;
-
 	let a = ["foo"];
 	let b = ["foo"];
 	let i = [a.iter(), b.iter()];
@@ -302,19 +406,18 @@ fn set_intersection_sorted_all() {
 
 #[tokio::test]
 async fn set_intersection_sorted_stream2() {
-	use futures::StreamExt;
-	use utils::{IterStream, set::intersection_sorted_stream2};
-
 	let a = ["bar"];
 	let b = ["bar", "foo"];
 	let r = intersection_sorted_stream2(a.iter().stream(), b.iter().stream())
 		.collect::<Vec<&str>>()
 		.await;
+
 	assert_eq!(r, &["bar"]);
 
 	let r = intersection_sorted_stream2(b.iter().stream(), a.iter().stream())
 		.collect::<Vec<&str>>()
 		.await;
+
 	assert_eq!(r, &["bar"]);
 
 	let a = ["aaa", "ccc", "xxx", "yyy"];
@@ -322,6 +425,7 @@ async fn set_intersection_sorted_stream2() {
 	let r = intersection_sorted_stream2(a.iter().stream(), b.iter().stream())
 		.collect::<Vec<&str>>()
 		.await;
+
 	assert!(r.is_empty(), "{r:?}");
 
 	let a = ["aaa", "ccc", "eee", "ggg"];
@@ -329,6 +433,7 @@ async fn set_intersection_sorted_stream2() {
 	let r = intersection_sorted_stream2(a.iter().stream(), b.iter().stream())
 		.collect::<Vec<&str>>()
 		.await;
+
 	assert_eq!(r, &["aaa", "ccc", "eee"]);
 
 	let a = ["aaa", "ccc", "eee", "ggg", "hhh", "iii"];
@@ -336,24 +441,24 @@ async fn set_intersection_sorted_stream2() {
 	let r = intersection_sorted_stream2(a.iter().stream(), b.iter().stream())
 		.collect::<Vec<&str>>()
 		.await;
+
 	assert_eq!(r, &["ccc", "ggg", "iii"]);
 }
 
 #[tokio::test]
 async fn set_difference_sorted_stream2() {
-	use futures::StreamExt;
-	use utils::{IterStream, set::difference_sorted_stream2};
-
 	let a = ["bar", "foo"];
 	let b = ["bar"];
 	let r = difference_sorted_stream2(a.iter().stream(), b.iter().stream())
 		.collect::<Vec<&str>>()
 		.await;
+
 	assert_eq!(r, &["foo"]);
 
 	let r = difference_sorted_stream2(b.iter().stream(), a.iter().stream())
 		.collect::<Vec<&str>>()
 		.await;
+
 	assert!(r.is_empty(), "{r:?}");
 
 	let a = ["aaa", "ccc", "xxx", "yyy"];
@@ -361,6 +466,7 @@ async fn set_difference_sorted_stream2() {
 	let r = difference_sorted_stream2(a.iter().stream(), b.iter().stream())
 		.collect::<Vec<&str>>()
 		.await;
+
 	assert_eq!(r, &["aaa", "ccc", "xxx", "yyy"]);
 
 	let a = ["aaa", "ccc", "eee", "ggg"];
@@ -368,6 +474,7 @@ async fn set_difference_sorted_stream2() {
 	let r = difference_sorted_stream2(a.iter().stream(), b.iter().stream())
 		.collect::<Vec<&str>>()
 		.await;
+
 	assert_eq!(r, &["ggg"]);
 
 	let a = ["aaa", "ccc", "eee", "ggg", "hhh", "iii"];
@@ -375,13 +482,12 @@ async fn set_difference_sorted_stream2() {
 	let r = difference_sorted_stream2(a.iter().stream(), b.iter().stream())
 		.collect::<Vec<&str>>()
 		.await;
+
 	assert_eq!(r, &["aaa", "eee", "hhh"]);
 }
 
 #[test]
-fn page_size() {
-	use crate::utils::sys::page_size;
-
+fn page_size_is_nonzero() {
 	let val = page_size().expect("Failed to get system page size");
 	println!("{val:?}");
 
@@ -440,4 +546,60 @@ fn hostname_domain_matching_is_case_insensitive_and_label_bounded() {
 			"hostname {hostname}, domain {domain}",
 		);
 	}
+}
+
+#[test]
+fn loopback_hosts_are_localhost_and_loopback_addresses() {
+	for (url, expected) in [
+		("http://localhost/cb", true),
+		("http://LOCALHOST:3001/cb", true),
+		("http://127.0.0.1/cb", true),
+		("http://127.0.0.2:8080/cb", true),
+		("http://[::1]/cb", true),
+		("http://[::1]:3001/cb", true),
+		("custom://LocalHost/cb", true),
+		("http://localhost.example.com/cb", false),
+		("http://example.com/cb", false),
+		("http://10.0.0.1/cb", false),
+		("http://[::2]/cb", false),
+		("com.example.app:/cb", false),
+	] {
+		let url = Url::parse(url).expect("valid url");
+
+		assert_eq!(is_loopback(&url), expected, "url {url}");
+	}
+}
+
+#[tokio::test]
+async fn option_future_unwrap_or_else_async() {
+	let present: OptionFuture<_> = Some(ready(1)).into();
+
+	assert_eq!(present.unwrap_or_else_async(|| ready(2)).await, 1);
+
+	let absent: OptionFuture<_> = None::<Ready<i32>>.into();
+
+	assert_eq!(absent.unwrap_or_else_async(|| ready(2)).await, 2);
+}
+
+#[test]
+fn budget_skips_items_past_the_limit() {
+	let kept: Vec<_> = budget([11, 4, 7, 6], 10, |&size| size)
+		.filter_map(Result::ok)
+		.collect();
+
+	assert_eq!(kept, [4, 6]);
+}
+
+#[tokio::test]
+async fn try_unzip_partial_keeps_every_pair_and_error() {
+	let items = [Ok((1, 'a')), Err(Error::Arithmetic("unread".into())), Ok((2, 'b'))];
+	let ((numbers, letters), errors): ((Vec<_>, Vec<_>), Vec<_>) = items
+		.into_iter()
+		.stream()
+		.try_unzip_partial()
+		.await;
+
+	assert_eq!(numbers, [1, 2]);
+	assert_eq!(letters, ['a', 'b']);
+	assert!(matches!(errors.as_slice(), [Error::Arithmetic(_)]));
 }

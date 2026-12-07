@@ -1,31 +1,35 @@
 use std::{borrow::Borrow, collections::HashMap, iter::once, sync::Arc, time::Instant};
 
-use futures::{FutureExt, StreamExt, TryFutureExt};
+use futures::{FutureExt, StreamExt};
 use ruma::{
 	CanonicalJsonObject, EventId, OwnedEventId, RoomId, RoomVersionId, ServerName,
-	events::StateEventType, room_version_rules::RoomVersionRules,
+	room_version_rules::RoomVersionRules,
 };
 use tuwunel_core::{
-	Result, debug, debug_info, err, implement, is_equal_to,
-	matrix::{Event, EventTypeExt, PduEvent, StateKey, pdu::check_rules, room_version},
-	trace,
+	Result, debug, debug_info, debug_warn, implement, is_equal_to, trace,
 	utils::{
 		BoolExt,
 		stream::{BroadbandExt, ReadyExt},
 	},
 	warn,
 };
+use tuwunel_matrix::{
+	Event, PduEvent,
+	pdu::check_rules,
+	room::state::resolution::{AuthCheckOutcome, auth_check},
+	room_version,
+};
 
 use super::{
 	backoff::{Context, Disposition, UPGRADE_RETRY},
+	handle_prev_pdu::PrevUpgrade,
 	policy_server::PolicyCheck,
-	state_local_build::{WalkMode, compare_shadow},
+	state_local_build::WalkMode,
 };
 use crate::rooms::{
-	state::{RoomMutexGuard, Trigger, prune_goal},
+	state::{IdMapState, RoomMutexGuard, Trigger, prune_goal},
 	state_compressor::{CompressedState, HashSetCompressStateEvent},
-	state_res::auth_check,
-	timeline::RawPduId,
+	timeline::{Incoming, RawPduId},
 };
 
 #[cfg(test)]
@@ -58,18 +62,22 @@ enum Standing {
 	level = "debug",
 	ret(level = "debug"),
 	skip_all,
-	fields(lev = %recursion_level)
+	fields(
+		lev = %recursion_level,
+	),
 )]
-#[expect(clippy::too_many_arguments)]
 pub(super) async fn upgrade_outlier_to_timeline_pdu(
 	&self,
-	origin: &ServerName,
-	room_id: &RoomId,
+	PrevUpgrade {
+		origin,
+		room_id,
+		room_version,
+		recursion_level,
+		create_event_id,
+		..
+	}: PrevUpgrade<'_>,
 	incoming_pdu: PduEvent,
 	mut pdu_json: CanonicalJsonObject,
-	room_version: &RoomVersionId,
-	recursion_level: usize,
-	create_event_id: &EventId,
 ) -> Result<Option<(RawPduId, bool)>> {
 	// Skip the PDU if we already have it as a timeline event
 	if let Ok(pdu_id) = self
@@ -124,7 +132,7 @@ pub(super) async fn upgrade_outlier_to_timeline_pdu(
 	// 14. Check if the event passes auth based on the current room state.
 	let soft_fail_current_state = !self
 		.current_state_auth_passes(room_id, &incoming_pdu, &room_rules)
-		.await;
+		.await?;
 
 	let soft_fail = soft_fail_pre || soft_fail_current_state;
 
@@ -133,7 +141,7 @@ pub(super) async fn upgrade_outlier_to_timeline_pdu(
 		.await;
 
 	let config = &self.services.server.config;
-	let max = config.forward_extremities_max;
+	let max = config.rooms.extremities.max;
 	let len = extremities
 		.len()
 		.saturating_add(usize::from(!soft_fail));
@@ -142,8 +150,8 @@ pub(super) async fn upgrade_outlier_to_timeline_pdu(
 		let goal = prune_goal(
 			len,
 			max,
-			config.forward_extremities_emergency_max,
-			config.forward_extremities_prune_batch,
+			config.rooms.extremities.emergency_max,
+			config.rooms.extremities.prune_batch,
 		);
 
 		let summary = self
@@ -168,6 +176,8 @@ pub(super) async fn upgrade_outlier_to_timeline_pdu(
 		.map(Arc::new)
 		.await;
 
+	// Memoize only complete local or fetched state after positional auth succeeds;
+	// soft-failed events cannot establish reusable state.
 	if matches!(resolved_via, ResolvedVia::Local | ResolvedVia::Fetch) && !soft_fail {
 		self.cache_resolved_state(room_id, incoming_pdu.event_id(), state_ids_compressed.clone())
 			.await;
@@ -175,17 +185,16 @@ pub(super) async fn upgrade_outlier_to_timeline_pdu(
 
 	// A soft-failed event is not a forward extremity, so it never drives the
 	// room's current state; only an accepted state event resolves forward.
-	if incoming_pdu.state_key().is_some() && !soft_fail {
-		self.resolve_and_force_state_after(
+	let shortstatehash = self
+		.prepare_accepted_state_after(
 			room_id,
 			room_version,
 			&incoming_pdu,
 			&state_at_incoming_event,
+			soft_fail,
 			&state_lock,
 		)
-		.boxed()
 		.await?;
-	}
 
 	// We use the `state_at_event` instead of `state_after` so we accurately
 	// represent the state for this event.
@@ -202,14 +211,15 @@ pub(super) async fn upgrade_outlier_to_timeline_pdu(
 	let pdu_id = self
 		.services
 		.timeline
-		.append_incoming_pdu(
-			&incoming_pdu,
+		.append_incoming_pdu(Incoming {
+			pdu: &incoming_pdu,
 			pdu_json,
-			extremities,
+			new_room_leafs: extremities,
 			state_ids_compressed,
 			soft_fail,
-			&state_lock,
-		)
+			shortstatehash,
+			state_lock: &state_lock,
+		})
 		.await?;
 
 	debug_assert!(
@@ -267,9 +277,9 @@ async fn current_state_auth_passes(
 	room_id: &RoomId,
 	incoming_pdu: &PduEvent,
 	room_rules: &RoomVersionRules,
-) -> bool {
+) -> Result<bool> {
 	trace!("Gathering current-state auth events.");
-	let Ok(auth_events) = self
+	let auth_events = self
 		.services
 		.state
 		.get_auth_events(
@@ -281,33 +291,17 @@ async fn current_state_auth_passes(
 			&room_rules.authorization,
 			true,
 		)
-		.await
-		.inspect_err(|error| {
-			warn!(
-				auth_leg = "current_state",
-				event_id = %incoming_pdu.event_id(),
-				%room_id,
-				%error,
-				"Current-state auth event lookup failed; soft-failing event.",
-			);
-		})
-	else {
-		return false;
-	};
-
-	let state_fetch = async |k: StateEventType, s: StateKey| {
-		auth_events
-			.get(&k.with_state_key(s.as_str()))
-			.map(ToOwned::to_owned)
-			.ok_or_else(|| err!(Request(NotFound("state event not found"))))
-	};
-
-	let event_fetch = async |event_id: OwnedEventId| self.event_fetch(&event_id).await;
+		.await;
 
 	trace!("Performing current-state auth check.");
-	auth_check(room_rules, incoming_pdu, &event_fetch, &state_fetch)
-		.await
-		.inspect_err(|error| {
+	let outcome = current_state_auth_outcome(auth_events, async move |auth_events| {
+		auth_check(room_rules, incoming_pdu, &*self.services.timeline, &auth_events).await
+	})
+	.await;
+
+	match outcome {
+		| Ok(AuthCheckOutcome::Allow) => Ok(true),
+		| Ok(AuthCheckOutcome::Deny(error)) => {
 			warn!(
 				auth_leg = "current_state",
 				event_id = %incoming_pdu.event_id(),
@@ -315,8 +309,32 @@ async fn current_state_auth_passes(
 				%error,
 				"Current-state auth check failed; soft-failing event.",
 			);
-		})
-		.is_ok()
+
+			Ok(false)
+		},
+		| Err(error) => {
+			warn!(
+				auth_leg = "current_state",
+				event_id = %incoming_pdu.event_id(),
+				%room_id,
+				%error,
+				"Current-state auth check could not be evaluated.",
+			);
+
+			Err(error)
+		},
+	}
+}
+
+async fn current_state_auth_outcome<AuthEvents, Check, CheckFuture>(
+	auth_events: Result<AuthEvents>,
+	check: Check,
+) -> Result<AuthCheckOutcome>
+where
+	Check: FnOnce(AuthEvents) -> CheckFuture,
+	CheckFuture: Future<Output = Result<AuthCheckOutcome>>,
+{
+	check(auth_events?).await
 }
 
 /// Re-examines an event that already carries a soft-fail marker.
@@ -385,7 +403,7 @@ async fn resolve_state_at_incoming_event(
 			.await?
 	} else {
 		self.state_at_incoming_resolved(incoming_pdu, room_id, room_version)
-			.boxed()
+			.boxed() // cold arm: multiple prev events
 			.await?
 	};
 
@@ -393,21 +411,25 @@ async fn resolve_state_at_incoming_event(
 		return Ok((state, ResolvedVia::Derived));
 	}
 
-	if let Some(state) = self
-		.cached_resolved_state(incoming_pdu.event_id())
-		.await
-	{
-		return Ok((state, ResolvedVia::Memo));
-	}
-
 	let config = &self.services.server.config;
-	let mode = if config.resolve_state_locally_shadow {
-		WalkMode::Shadow
-	} else {
-		WalkMode::Active
-	};
+	let enabled = config.federation.resolve_state_locally
+		&& config.federation.resolve_state_locally_max > 0
+		&& !config.federation.resolve_state_locally_shadow;
 
-	let enabled = config.resolve_state_locally && config.resolve_state_locally_max > 0;
+	if enabled {
+		match self
+			.cached_resolved_state(incoming_pdu.event_id())
+			.await
+		{
+			| Ok(Some(state)) => return Ok((state, ResolvedVia::Memo)),
+			| Ok(None) => (),
+			| Err(error) => debug_warn!(
+				event_id = %incoming_pdu.event_id(),
+				%error,
+				"Failed to load resolved state memo.",
+			),
+		}
+	}
 
 	let local = enabled
 		.then_async(|| {
@@ -416,19 +438,16 @@ async fn resolve_state_at_incoming_event(
 				incoming_pdu,
 				room_version,
 				create_event_id,
-				mode,
+				WalkMode::Active,
 			)
-			.boxed()
 		})
 		.await
 		.transpose()?
 		.flatten();
 
-	let shadow = match (mode, local) {
-		| (WalkMode::Active, Some(state)) => return Ok((state, ResolvedVia::Local)),
-		| (WalkMode::Shadow, local) => local,
-		| (WalkMode::Active, None) => None,
-	};
+	if let Some(state) = local {
+		return Ok((state, ResolvedVia::Local));
+	}
 
 	let state = self
 		.fetch_state(
@@ -439,13 +458,9 @@ async fn resolve_state_at_incoming_event(
 			recursion_level,
 			create_event_id,
 		)
-		.boxed()
+		.boxed() // cold arm: federation fallback
 		.await?
 		.expect("fetch_state always resolves state to some");
-
-	if let Some(local) = shadow {
-		compare_shadow(room_id, incoming_pdu.event_id(), &local, &state);
-	}
 
 	Ok((state, ResolvedVia::Fetch))
 }
@@ -458,30 +473,20 @@ async fn auth_check_outlier_pdu(
 	room_rules: &RoomVersionRules,
 	state_at_incoming_event: &HashMap<u64, OwnedEventId>,
 ) -> Result {
-	// 11. Check the auth of the event passes based on the state of the event
+	// Every event holding a `shorteventid_shortstatehash` row passed spec check 5
+	// (auth against the state at its own position) as a hard reject; soft failure
+	// (spec check 6) still writes the row, so soft-failed events are valid fold
+	// inputs while positionally rejected events never gain a row.
 
-	let state_fetch = async |k: StateEventType, s: StateKey| {
-		let shortstatekey = self
-			.services
-			.short
-			.get_shortstatekey(&k, s.as_str())
-			.await?;
-
-		let event_id = state_at_incoming_event
-			.get(&shortstatekey)
-			.ok_or_else(|| {
-				err!(Request(NotFound(
-					"shortstatekey {shortstatekey:?} not found for ({k:?},{s:?})"
-				)))
-			})?;
-
-		self.services.timeline.get_pdu(event_id).await
+	let state_fetch = IdMapState {
+		services: &self.services,
+		ids: state_at_incoming_event,
 	};
 
-	let event_fetch = async |event_id: OwnedEventId| self.event_fetch(&event_id).await;
-
 	trace!("Performing positional auth check.");
-	auth_check(room_rules, incoming_pdu, &event_fetch, &state_fetch)
+	auth_check(room_rules, incoming_pdu, &*self.services.timeline, state_fetch)
+		.await
+		.and_then(AuthCheckOutcome::into_result)
 		.inspect_err(|error| {
 			warn!(
 				auth_leg = "positional",
@@ -491,9 +496,6 @@ async fn auth_check_outlier_pdu(
 				"Positional auth check failed.",
 			);
 		})
-		.await?;
-
-	Ok(())
 }
 
 #[implement(super::Service)]
@@ -566,14 +568,42 @@ async fn compute_remaining_extremities(
 }
 
 #[implement(super::Service)]
-async fn resolve_and_force_state_after(
+async fn prepare_accepted_state_after(
+	&self,
+	room_id: &RoomId,
+	room_version: &RoomVersionId,
+	incoming_pdu: &PduEvent,
+	state_at_incoming_event: &HashMap<u64, OwnedEventId>,
+	soft_fail: bool,
+	state_lock: &RoomMutexGuard,
+) -> Result<Option<u64>> {
+	incoming_pdu
+		.state_key()
+		.is_some()
+		.and_is(!soft_fail)
+		.then_async(|| {
+			self.resolve_and_prepare_state_after(
+				room_id,
+				room_version,
+				incoming_pdu,
+				state_at_incoming_event,
+				state_lock,
+			)
+			.boxed() // cold arm: state event
+		})
+		.map(Option::transpose)
+		.await
+}
+
+#[implement(super::Service)]
+async fn resolve_and_prepare_state_after(
 	&self,
 	room_id: &RoomId,
 	room_version: &RoomVersionId,
 	incoming_pdu: &PduEvent,
 	state_at_incoming_event: &HashMap<u64, OwnedEventId>,
 	state_lock: &RoomMutexGuard,
-) -> Result {
+) -> Result<u64> {
 	// We also add state after incoming event to the fork states
 	let mut state_after = state_at_incoming_event.clone();
 	if let Some(state_key) = incoming_pdu.state_key() {
@@ -600,10 +630,9 @@ async fn resolve_and_force_state_after(
 	trace!("Resolving new room state.");
 	let new_room_state = self
 		.resolve_state(room_id, room_version, state_after)
-		.boxed()
+		.boxed() // size firewall
 		.await?;
 
-	// Set the new room state to the resolved state
 	trace!("Saving resolved state.");
 	let HashSetCompressStateEvent { shortstatehash, added, removed } = self
 		.services
@@ -615,12 +644,12 @@ async fn resolve_and_force_state_after(
 		?shortstatehash,
 		added = added.len(),
 		removed = removed.len(),
-		"Forcing new room state."
+		"Preparing new room state."
 	);
 	self.services
 		.state
-		.force_state(room_id, shortstatehash, added, removed, state_lock)
+		.prepare_force_state(room_id, &added, state_lock)
 		.await?;
 
-	Ok(())
+	Ok(shortstatehash)
 }

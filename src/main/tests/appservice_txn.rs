@@ -1,9 +1,6 @@
 #![cfg(test)]
 
-use std::{
-	fs::remove_dir_all, iter::once, process::id as process_id, str::from_utf8, sync::Arc,
-	time::Duration,
-};
+use std::{fs::remove_dir_all, iter::once, str::from_utf8, sync::Arc, time::Duration};
 
 use serde_json::{Value, json};
 use tokio::{
@@ -22,7 +19,7 @@ use tuwunel_core::{
 		device_id,
 	},
 };
-use tuwunel_service::Services;
+use tuwunel_service::{Services, users::DeviceListChange};
 
 const TO_DEVICE: &str = "de.sorunome.msc2409.to_device";
 const DEVICE_LISTS: &str = "org.matrix.msc3202.device_lists";
@@ -35,12 +32,11 @@ const FALLBACK: &str = "org.matrix.msc3202.device_unused_fallback_key_types";
 /// transaction IDs.
 #[test]
 fn appservice_e2ee_transactions() -> Result {
-	let db_path = format!("/tmp/tuwunel-test-appservice-txn-{}", process_id());
+	let db_path = Args::test_database_path("appservice-txn");
 
-	let mut args = Args::default_test(&["fresh", "cleanup"]);
-	args.maintenance = true;
-	args.option
-		.push(format!("database_path=\"{db_path}\""));
+	let args = Args::default_test(&["fresh", "cleanup"])
+		.with_database_path(&db_path)
+		.with_maintenance();
 
 	let runtime = Runtime::new(Some(&args))?;
 	let server = Server::new(Some(&args), Some(&runtime))?;
@@ -101,8 +97,9 @@ async fn run_cases(services: &Arc<Services>) -> Result {
 	// A device-key change fans out a `device_lists.changed` marker.
 	services
 		.users
-		.mark_device_key_update(&on_ghost)
+		.mark_device_key_update(&on_ghost, DeviceListChange::Resync)
 		.await;
+
 	let (_, body) = recv_txn(&mut rx).await?;
 	let txn = parse(&body)?;
 	assert_device_lists_changed(&txn, &on_ghost)?;

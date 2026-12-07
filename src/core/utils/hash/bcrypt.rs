@@ -48,7 +48,8 @@ mod tests {
 	#[test]
 	fn synapse_hash_is_legacy() {
 		assert!(hash::is_legacy_password_hash(SYNAPSE_HASH));
-		let argon = hash::password("temp123").expect("digest");
+		let cost = hash::Cost { m_cost: 19_456, t_cost: 2, p_cost: 1 };
+		let argon = hash::password("temp123", cost).expect("digest");
 		assert!(!hash::is_legacy_password_hash(&argon));
 	}
 }

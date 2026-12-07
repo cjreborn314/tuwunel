@@ -84,6 +84,19 @@ on:
           value is a JSON object containing keys 'src' and 'dst'. dst is the artifact name,
           src is optional path inside image, defaulting to dst.
 
+    secrets:
+      cachix_auth_token:
+        required: false
+        description: >
+          Write token for the Cachix binary cache. When absent the nix targets
+          still substitute from the caches, they just do not upload.
+      attic_token:
+        required: false
+        description: >
+          Write token for the self-hosted binary cache. Independent of the
+          Cachix token; either, both, or neither may be present.
+
+# No permissions block: inherit the caller's, so package.yml can grant release uploads.
 jobs:
   bake:
     if: >
@@ -119,7 +132,7 @@ jobs:
         machine: ${{fromJSON(inputs.machines)}}
 
     steps:
-    - uses: actions/checkout@v7
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         ref: ${{inputs.checkout || github.sha}}
         fetch-depth: 1
@@ -138,6 +151,7 @@ jobs:
         sys_version: ${{matrix.sys_version}}
         sys_target: ${{matrix.sys_target}}
         machine: ${{matrix.machine}}
+        runner_name: ${{runner.name}}
         acct: ${{github.actor}}
         repo: ${{github.repository}}
         CI_VERBOSE_ENV: ${{inputs.verbose_env}}
@@ -146,6 +160,8 @@ jobs:
         rust_nightly: ${{inputs.rust_nightly}}
         git_checkout: ${{inputs.checkout}}
         rustdoc_base_path: ${{inputs.rustdoc_base_path}}
+        CACHIX_AUTH_TOKEN: ${{secrets.cachix_auth_token}}
+        ATTIC_TOKEN: ${{secrets.attic_token}}
 
       run: |
         docker/bake.sh "${{matrix.bake_target}}"
@@ -166,6 +182,7 @@ jobs:
 
       run: |
         cid=$(docker create "$iid" /)
+        trap 'docker rm -f "$cid" >/dev/null' EXIT
         rm -rf _artifact
         mkdir -p "_artifact"
         docker cp "$cid:$src" "_artifact/$dst"
@@ -250,7 +267,7 @@ jobs:
         !failure() && !cancelled()
         && fromJSON(inputs.artifact)[matrix.bake_target].dst
 
-      uses: actions/upload-artifact@v7
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         path: _artifact/*
         name: ${{matrix.cargo_profile}}-${{matrix.feat_set}}-${{matrix.sys_target}}-${{fromJSON(inputs.artifact)[matrix.bake_target].dst}}
@@ -262,7 +279,7 @@ jobs:
         && fromJSON(inputs.artifact)[matrix.bake_target].dst
         && fromJSON(inputs.artifact)[matrix.bake_target].pages == true
 
-      uses: actions/upload-pages-artifact@v5
+      uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
       with:
         path: _artifact/${{fromJSON(inputs.artifact)[matrix.bake_target].dst}}
         name: github-pages-${{fromJSON(inputs.artifact)[matrix.bake_target].dst}}
@@ -276,7 +293,7 @@ jobs:
         && contains(github.ref, 'refs/tags/v')
         && inputs.release_url
 
-      uses: actions/upload-release-asset@v1
+      uses: actions/upload-release-asset@e8f9f06c4b078e705bd2ea027f0926603fc9b4d5 # v1.0.2
       env:
         GITHUB_TOKEN: ${{secrets.GITHUB_TOKEN}}
       with:

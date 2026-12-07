@@ -1,24 +1,40 @@
 #![cfg(test)]
 
-use std::{
-	env::var, fs::remove_dir_all, net::TcpListener, path::PathBuf, process::id as process_id,
-};
+use std::{fs::remove_dir_all, net::TcpListener};
 
 use serde_json::json;
 use tuwunel::{Args, Runtime, Server, async_run, async_start, async_stop};
 use tuwunel_core::{Err, Result, utils::BoolExt};
 use tuwunel_service::Services;
 
-use self::msc3664::{CONDITION_KIND, Client, highlighted, notified, register, wait_until_ready};
+use self::{
+	client::{Client, register, wait_until_ready},
+	msc3664::{CONDITION_KIND, highlighted, notified, public_room},
+};
 
+mod client;
 mod msc3664;
+
+#[expect(dead_code)] // Only the event PUT is used from the event add-on.
+#[path = "client/event.rs"]
+mod event;
+
+#[path = "client/get.rs"]
+mod get;
+
+#[expect(dead_code)] // Only the self-membership action is used from the add-on.
+#[path = "client/membership.rs"]
+mod membership;
+
+#[path = "client/put.rs"]
+mod put;
 
 const AUTHOR_TOKEN: &str = "msc3664-disabled-author-access-token";
 const READER_TOKEN: &str = "msc3664-disabled-reader-access-token";
 
 /// Holds the default off state of the MSC3664 condition.
 ///
-/// The server resolves no relations unless `msc3664_related_event_match` is
+/// The server resolves no relations unless `push.msc3664_related_event_match` is
 /// set, so a rule using the condition must match nothing at all, including the
 /// relation-type-only shape that needs no related event to decide. Reactions
 /// then stay suppressed by the default rule, as on any server without MSC3664.
@@ -31,17 +47,13 @@ fn related_event_match_is_inert_by_default() -> Result {
 	let listener = TcpListener::bind(("127.0.0.1", 0))?;
 	let port = listener.local_addr()?.port();
 
-	let root = var("TMPDIR").unwrap_or_else(|_| "/nvme/target/tmp".into());
-	let db_path = PathBuf::from(root).join(format!("tuwunel-msc3664-disabled-{}", process_id()));
+	let db_path = Args::test_database_path("msc3664-disabled");
 
-	let mut args = Args::default_test(&["fresh", "cleanup"]);
+	let mut args = Args::default_test(&["fresh", "cleanup"])
+		.with_database_path(&db_path)
+		.with_loopback_listener(port);
 
-	args.option.extend([
-		format!("database_path={db_path:?}"),
-		"address=[\"127.0.0.1\"]".to_owned(),
-		format!("port={port}"),
-		"listening=true".to_owned(),
-	]);
+	args.option.extend(["listening=true".to_owned()]);
 
 	let runtime = Runtime::new(Some(&args))?;
 	let server = Server::new(Some(&args), Some(&runtime))?;
@@ -76,8 +88,8 @@ fn related_event_match_is_inert_by_default() -> Result {
 async fn exercise(services: &Services, base: &str) -> Result {
 	wait_until_ready(services, base).await?;
 
-	if services.config.msc3664_related_event_match {
-		return Err!("msc3664_related_event_match must default to off");
+	if services.config.push.msc3664_related_event_match {
+		return Err!("push.msc3664_related_event_match must default to off");
 	}
 
 	let author = register(services, "msc3664offauthor", AUTHOR_TOKEN).await?;
@@ -86,9 +98,9 @@ async fn exercise(services: &Services, base: &str) -> Result {
 
 	let writer = Client { services, base, token: AUTHOR_TOKEN };
 	let reader = Client { services, base, token: READER_TOKEN };
-	let room = writer.create_room().await?;
+	let room = writer.create_room(&public_room()).await?;
 
-	reader.join(&room).await?;
+	reader.act(&room, "join").await?;
 
 	if writer.condition_capability().await?.is_some() {
 		return Err!("the condition is not evaluated but its capability is advertised");
@@ -182,11 +194,11 @@ async fn exercise(services: &Services, base: &str) -> Result {
 		.await?;
 
 	if notified(services, &author, &room, baseline.saturating_add(1)).await {
-		return Err!("a reaction notified while msc3664_related_event_match was off");
+		return Err!("a reaction notified while push.msc3664_related_event_match was off");
 	}
 
 	if highlighted(services, &author, &room, 1).await {
-		return Err!("a reaction highlighted while msc3664_related_event_match was off");
+		return Err!("a reaction highlighted while push.msc3664_related_event_match was off");
 	}
 
 	Ok(())

@@ -1,9 +1,6 @@
 #![cfg(test)]
 
-use std::{
-	env::var, fs::remove_dir_all, net::TcpListener, path::PathBuf, process::id as process_id,
-	time::Duration,
-};
+use std::{fs::remove_dir_all, net::TcpListener, time::Duration};
 
 use serde_json::{Value, json};
 use tokio::time::{sleep, timeout};
@@ -13,6 +10,11 @@ use tuwunel_core::{
 	ruma::{OwnedRoomId, UserId},
 };
 use tuwunel_service::{Services, users::Register};
+
+use self::sync::joined_room;
+
+#[path = "client/sync.rs"]
+mod sync;
 
 const STABLE_REQUEST: &str = "use_state_after";
 const STABLE_RESPONSE: &str = "state_after";
@@ -24,18 +26,13 @@ fn corrupt_state_after_is_scoped_to_one_joined_room() -> Result {
 	let listener = TcpListener::bind(("127.0.0.1", 0))?;
 	let port = listener.local_addr()?.port();
 
-	let root = var("TMPDIR").unwrap_or_else(|_| "/nvme/target/tmp".into());
-	let db_path =
-		PathBuf::from(root).join(format!("tuwunel-sync-state-after-corruption-{}", process_id()));
+	let db_path = Args::test_database_path("sync-state-after-corruption");
 
-	let mut args = Args::default_test(&["fresh", "cleanup"]);
+	let mut args = Args::default_test(&["fresh", "cleanup"])
+		.with_database_path(&db_path)
+		.with_loopback_listener(port);
 
-	args.option.extend([
-		format!("database_path={db_path:?}"),
-		"address=[\"127.0.0.1\"]".to_owned(),
-		format!("port={port}"),
-		"listening=true".to_owned(),
-	]);
+	args.option.extend(["listening=true".to_owned()]);
 
 	let runtime = Runtime::new(Some(&args))?;
 	let server = Server::new(Some(&args), Some(&runtime))?;
@@ -366,10 +363,4 @@ fn assert_empty_requested_field(response: &Value, room_id: &OwnedRoomId, field: 
 	}
 
 	Ok(())
-}
-
-fn joined_room<'a>(response: &'a Value, room_id: &OwnedRoomId) -> Result<&'a Value> {
-	response["rooms"]["join"]
-		.get(room_id.as_str())
-		.ok_or_else(|| err!("sync response omitted joined room {room_id}"))
 }

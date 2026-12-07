@@ -3,7 +3,7 @@ use std::{
 	fs::{read, remove_dir_all, remove_file, write},
 	net::TcpListener,
 	path::{Path, PathBuf},
-	process::{Command, id as process_id},
+	process::Command,
 	sync::Arc,
 };
 
@@ -15,7 +15,7 @@ use tuwunel_service::Services;
 
 use super::{
 	RestartState,
-	scenarios::{JWT_SECRET, first_phase, second_phase},
+	scenarios::{JWT_SECRET, first_phase, second_phase, verify_spent_after_restart},
 };
 
 struct TestPaths {
@@ -43,22 +43,19 @@ pub(super) fn run() -> Result {
 	match var(TEST_PHASE_ENV).ok().as_deref() {
 		| Some("prepare") => prepare_restart_state(),
 		| Some("redeem") => redeem_after_restart(),
+		| Some("verify") => verify_after_second_restart(),
 		| _ => run_restart_pair(),
 	}
 }
 
 fn run_restart_pair() -> Result {
-	let root = var("TMPDIR").unwrap_or_else(|_| "/nvme/target/tmp".into());
-	let root = PathBuf::from(root);
-	let suffix = process_id();
-	let paths = TestPaths {
-		database: root.join(format!("tuwunel-email-password-reset-{suffix}")),
-		state: root.join(format!("tuwunel-email-password-reset-{suffix}.json")),
-	};
+	let database = Args::test_database_path("email-password-reset");
+	let state = database.with_extension("json");
+	let paths = TestPaths { database, state };
 
 	let executable = current_exe()?;
 
-	for phase in ["prepare", "redeem"] {
+	for phase in ["prepare", "redeem", "verify"] {
 		let status = Command::new(&executable)
 			.env(TEST_PHASE_ENV, phase)
 			.env(TEST_DATABASE_ENV, &paths.database)
@@ -94,11 +91,27 @@ fn redeem_after_restart() -> Result {
 	let smtp_port = smtp_listener.local_addr()?.port();
 	let database = child_path(TEST_DATABASE_ENV)?;
 	let state_path = child_path(TEST_STATE_ENV)?;
+	let state = serde_json::from_slice::<RestartState>(&read(&state_path)?)?;
+	let config = ServerConfig { smtp_port };
+
+	let state = run_server(&database, &[], config, move |services, client, base| {
+		second_phase(services, client, base, state)
+	})?;
+
+	write(state_path, serde_json::to_vec(&state)?)?;
+	Ok(())
+}
+
+fn verify_after_second_restart() -> Result {
+	let smtp_listener = TcpListener::bind(("127.0.0.1", 0))?;
+	let smtp_port = smtp_listener.local_addr()?.port();
+	let database = child_path(TEST_DATABASE_ENV)?;
+	let state_path = child_path(TEST_STATE_ENV)?;
 	let state = serde_json::from_slice::<RestartState>(&read(state_path)?)?;
 	let config = ServerConfig { smtp_port };
 
 	run_server(&database, &[], config, move |services, client, base| {
-		second_phase(services, client, base, state)
+		verify_spent_after_restart(services, client, base, state)
 	})
 }
 
@@ -120,14 +133,14 @@ where
 {
 	let listener = TcpListener::bind(("127.0.0.1", 0))?;
 	let port = listener.local_addr()?.port();
-	let mut args = Args::default_test(test_modes);
+	let mut args = Args::default_test(test_modes)
+		.with_database_path(db_path)
+		.with_loopback_listener(port);
 
 	args.option.extend([
-		format!("database_path={db_path:?}"),
-		"address=[\"127.0.0.1\"]".to_owned(),
-		format!("port={port}"),
 		"listening=true".to_owned(),
 		format!("smtp.connection_uri=\"smtp://127.0.0.1:{}\"", config.smtp_port),
+		"smtp.forbidden_email_domains=['^example[.]org$']".to_owned(),
 		"smtp.sender=\"noreply@example.org\"".to_owned(),
 		format!("well_known.client=\"http://127.0.0.1:{port}\""),
 		"jwt.enable=true".to_owned(),

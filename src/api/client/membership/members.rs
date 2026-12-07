@@ -1,48 +1,52 @@
 use axum::extract::State;
-use futures::{FutureExt, StreamExt, pin_mut};
+use futures::{FutureExt, StreamExt};
 use ruma::{
 	api::client::membership::{
-		get_member_events::{self},
+		get_member_events,
 		joined_members::{self, v3::RoomMember},
 	},
 	events::{
 		StateEventType,
-		room::{
-			history_visibility::{HistoryVisibility, RoomHistoryVisibilityEventContent},
-			member::{MembershipState, RoomMemberEventContent},
-		},
+		room::member::{MembershipState, RoomMemberEventContent},
 	},
 };
-use tuwunel_core::{
-	Err, Result, at, is_equal_to, is_not_equal_to,
-	matrix::Event,
-	utils::{
-		future::{BoolExt, TryExtExt},
-		stream::ReadyExt,
-	},
-};
+use tuwunel_core::{Err, Result, at, err, is_equal_to, is_not_equal_to, utils::stream::ReadyExt};
+use tuwunel_matrix::{Event, PduCount};
 
 use crate::Ruma;
 
-/// # `GET /_matrix/client/r0/rooms/{roomId}/members`
+/// Lists the room's member events at the current state or a token's snapshot.
 ///
-/// Lists all joined users in a room (TODO: at a specific point in time, with a
-/// specific membership).
-///
-/// - Only works if the user is currently joined
+/// Accepts sync `prev_batch`/`next_batch` and `/messages` tokens.
+/// Visibility is decided from the caller's current membership; Synapse
+/// decides it from the state at the token. A former member's snapshot never
+/// extends past their departure.
 pub(crate) async fn get_member_events_route(
 	State(services): State<crate::State>,
 	body: Ruma<get_member_events::v3::Request>,
 ) -> Result<get_member_events::v3::Response> {
+	let denied = "You aren't a member of the room and weren't previously a member of the room.";
+
 	if !services
 		.state_accessor
 		.user_can_see_state_events(body.sender_user(), &body.room_id)
 		.await
 	{
-		return Err!(Request(Forbidden(
-			"You aren't a member of the room and weren't previously a member of the room."
-		)));
+		return Err!(Request(Forbidden("{denied}")));
 	}
+
+	let at: Option<PduCount> = body
+		.at
+		.as_deref()
+		.map(str::parse)
+		.transpose()
+		.map_err(|_| err!(Request(InvalidParam("Invalid `at` token."))))?;
+
+	let shortstatehash = services
+		.state_accessor
+		.user_visible_shortstatehash(body.sender_user(), &body.room_id, at)
+		.map(|result| result?.ok_or_else(|| err!(Request(Forbidden("{denied}")))))
+		.await?;
 
 	let membership = body.membership.as_ref();
 	let not_membership = body.not_membership.as_ref();
@@ -54,8 +58,7 @@ pub(crate) async fn get_member_events_route(
 	Ok(get_member_events::v3::Response {
 		chunk: services
 			.state_accessor
-			.room_state_full(&body.room_id)
-			.ready_filter_map(Result::ok)
+			.state_full(shortstatehash)
 			.ready_filter(|((ty, _), _)| *ty == StateEventType::RoomMember)
 			.map(at!(1))
 			.ready_filter(|pdu| {
@@ -63,9 +66,10 @@ pub(crate) async fn get_member_events_route(
 					.as_ref()
 					.is_ok_and(membership_filter)
 			})
+			.map(Event::into_pdu)
+			.map(|pdu| pdu.without_private_unless_sender(Some(body.sender_user())))
 			.map(Event::into_format)
 			.collect()
-			.boxed()
 			.await,
 	})
 }
@@ -80,19 +84,11 @@ pub(crate) async fn joined_members_route(
 	State(services): State<crate::State>,
 	body: Ruma<joined_members::v3::Request>,
 ) -> Result<joined_members::v3::Response> {
-	let is_joined = services
-		.state_cache
-		.is_joined(body.sender_user(), &body.room_id);
-
-	let is_world_readable = services
+	if !services
 		.state_accessor
-		.room_state_get_content(&body.room_id, &StateEventType::RoomHistoryVisibility, "")
-		.map_ok_or(false, |c: RoomHistoryVisibilityEventContent| {
-			c.history_visibility == HistoryVisibility::WorldReadable
-		});
-
-	pin_mut!(is_joined, is_world_readable);
-	if !is_joined.or(is_world_readable).await {
+		.user_can_peek(body.sender_user(), &body.room_id)
+		.await
+	{
 		return Err!(Request(Forbidden("You aren't a member of the room.")));
 	}
 
@@ -119,7 +115,6 @@ pub(crate) async fn joined_members_route(
 				})
 			})
 			.collect()
-			.boxed()
 			.await,
 	})
 }

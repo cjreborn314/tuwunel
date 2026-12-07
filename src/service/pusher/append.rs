@@ -1,33 +1,34 @@
 use std::{collections::HashSet, sync::Arc};
 
 use futures::{
-	FutureExt, StreamExt,
+	FutureExt, Stream, StreamExt,
 	future::{join, join4},
 };
 use ruma::{
 	EventId, RoomId, UserId,
-	api::client::push::ProfileTag,
+	api::client::push::{ProfileTag, Pusher, PusherKind},
 	events::{
-		AnySyncTimelineEvent, GlobalAccountDataEventType, TimelineEventType,
-		push_rules::PushRulesEvent, room::power_levels::RoomPowerLevels,
+		AnySyncTimelineEvent, TimelineEventType,
+		invite_permission_config::InvitePermission,
+		room::{member::MembershipState, power_levels::RoomPowerLevels},
 	},
-	push::{Action, Actions, HighlightTweakValue, Ruleset, Tweak},
+	push::{Action, Actions, HighlightTweakValue, Tweak},
 	serde::Raw,
 };
 use serde::{Deserialize, Serialize};
 use tracing::Level;
 use tuwunel_core::{
-	Result, implement,
-	matrix::{
-		event::Event,
-		pdu::{Count, Pdu, PduId, RawPduId},
-	},
-	trace,
+	Result, implement, trace,
 	utils::{
-		BoolExt, ReadyExt, future::TryExtExt, option::OptionExt, result::ErrLog, time::now_millis,
+		BoolExt, ReadyExt, future::TryExtExt, option::OptionExt, result::ErrLog,
+		stream::TryIgnore, time::now_millis,
 	},
 };
-use tuwunel_database::{Deserialized, Json, Map};
+use tuwunel_database::{Deserialized, Ignore, Interfix, Json, Map, deserialize_from_slice};
+use tuwunel_matrix::{
+	event::Event,
+	pdu::{Count, Pdu, PduId, RawPduId},
+};
 
 use super::{Evaluate, RelatedEvents};
 use crate::rooms::short::ShortRoomId;
@@ -92,6 +93,7 @@ pub(crate) async fn append_pdu(&self, pdu_id: RawPduId, pdu: &Pdu) -> Result {
 		.get_power_levels(pdu.room_id())
 		.ok();
 
+	// Send generality
 	let (mut push_target, power_levels) = join(push_target, power_levels).boxed().await;
 
 	if *pdu.kind() == TimelineEventType::RoomMember
@@ -101,6 +103,7 @@ pub(crate) async fn append_pdu(&self, pdu_id: RawPduId, pdu: &Pdu) -> Result {
 			.users
 			.is_active_local(&target_user_id)
 			.await
+		&& self.invite_notifiable(pdu, &target_user_id).await
 	{
 		push_target.insert(target_user_id);
 	}
@@ -130,6 +133,30 @@ pub(crate) async fn append_pdu(&self, pdu_id: RawPduId, pdu: &Pdu) -> Result {
 	Ok(())
 }
 
+/// MSC4155: whether an invite may notify the user it names.
+///
+/// Every other membership transition notifies as before; only an invite the
+/// recipient ignores or blocks is withheld, matching what sync serves them.
+#[implement(super::Service)]
+async fn invite_notifiable(&self, pdu: &Pdu, user_id: &UserId) -> bool {
+	#[derive(Deserialize)]
+	struct Membership {
+		membership: MembershipState,
+	}
+
+	let is_invite = pdu
+		.get_content()
+		.is_ok_and(|content: Membership| content.membership == MembershipState::Invite);
+
+	!is_invite
+		|| self
+			.services
+			.users
+			.invite_permission(pdu.sender(), user_id)
+			.await
+			.eq(&InvitePermission::Allow)
+}
+
 #[implement(super::Service)]
 async fn append_pdu_for_user(
 	&self,
@@ -143,18 +170,11 @@ async fn append_pdu_for_user(
 		related_events,
 	}: Appended<'_>,
 ) {
-	let rules_for_user = self
-		.services
-		.account_data
-		.get_global(user, GlobalAccountDataEventType::PushRules)
-		.await
-		.log_err(Level::TRACE)
-		.map_or_else(|_| Ruleset::server_default(user), |ev: PushRulesEvent| ev.content.global);
-
+	let ruleset = self.ruleset(user).await;
 	let actions = self
 		.get_actions(Evaluate {
 			user,
-			ruleset: &rules_for_user,
+			ruleset: &ruleset,
 			power_levels,
 			pdu: serialized,
 			room_id: pdu.room_id(),
@@ -211,18 +231,67 @@ async fn append_pdu_for_user(
 		}
 	}
 
-	if notify || highlight || self.services.config.push_everything {
-		self.get_pushkeys(user)
-			.map(ToOwned::to_owned)
-			.ready_for_each(|push_key| {
-				self.services
-					.sending
-					.send_pdu_push(pdu_id, user, push_key)
-					.log_err(Level::TRACE)
-					.ok();
+	// Email is built from the recorded rows, so only a recorded notification wakes it.
+	let mailable = notify && matches!(PduId::from(*pdu_id).count, Count::Normal(_));
+
+	if notify || highlight || self.services.config.push.everything {
+		self.keyed_pushers(user)
+			.ready_for_each(|(pushkey, pusher)| {
+				self.dispatch_push(user, pdu_id, pushkey, pusher, mailable);
 			})
 			.await;
 	}
+}
+
+/// The user's pushers by pushkey, each `None` when it cannot be decoded.
+///
+/// The pushkey comes from the row's key, so a pusher that cannot be decoded is
+/// still known by it.
+#[implement(super::Service)]
+fn keyed_pushers<'a>(
+	&'a self,
+	user: &'a UserId,
+) -> impl Stream<Item = (&'a str, Option<Pusher>)> + Send + 'a {
+	let prefix = (user, Interfix);
+
+	self.db
+		.senderkey_pusher
+		.stream_prefix(&prefix)
+		.ignore_err()
+		.map(|((_, pushkey), pusher): ((Ignore, &str), &[u8])| {
+			(pushkey, deserialize_from_slice(pusher).ok())
+		})
+}
+
+/// Hands one appended event to one of the user's pushers, by kind.
+///
+/// An email pusher wakes the email worker when there is a recorded notification
+/// to mail, and an HTTP pusher queues a push. A pusher that cannot be decoded
+/// is queued a push too, and its delivery reports the fault.
+#[implement(super::Service)]
+fn dispatch_push(
+	&self,
+	user: &UserId,
+	pdu_id: &RawPduId,
+	pushkey: &str,
+	pusher: Option<Pusher>,
+	mailable: bool,
+) {
+	match pusher.map(|Pusher { ids, kind, .. }| (kind, ids.pushkey)) {
+		| None => self.queue_push(user, pdu_id, pushkey.to_owned()),
+		| Some((PusherKind::Email(_), _)) if mailable => self.wake_email(user, pushkey),
+		| Some((PusherKind::Http(_), pushkey)) => self.queue_push(user, pdu_id, pushkey),
+		| Some(_) => {},
+	}
+}
+
+#[implement(super::Service)]
+fn queue_push(&self, user: &UserId, pdu_id: &RawPduId, pushkey: String) {
+	self.services
+		.sending
+		.send_pdu_push(pdu_id, user, pushkey)
+		.log_err(Level::TRACE)
+		.ok();
 }
 
 #[implement(super::Service)]

@@ -9,12 +9,11 @@ use ruma::{
 	ServerName,
 };
 use tuwunel_core::{
-	debug, debug_error, debug_warn, expected, implement,
-	matrix::{PduEvent, pdu::MAX_AUTH_EVENTS},
-	trace,
+	debug, debug_error, debug_warn, expected, implement, trace,
 	utils::stream::{BroadbandExt, IterStream},
 	warn,
 };
+use tuwunel_matrix::{PduEvent, pdu::MAX_AUTH_EVENTS};
 
 use super::backoff::{Context, Disposition};
 use crate::fetcher::{Op, Opts};
@@ -53,7 +52,7 @@ where
 		.stream()
 		.broad_then(|event_id| self.fetch_auth_chain(origin, room_id, event_id, room_version))
 		.collect()
-		.boxed()
+		.boxed() // size firewall
 		.await;
 
 	events_with_auth_events
@@ -88,6 +87,7 @@ where
 						return pdus;
 					}
 
+					// recursion cycle
 					let outlier = Box::pin(self.handle_outlier_pdu(
 						origin,
 						room_id,

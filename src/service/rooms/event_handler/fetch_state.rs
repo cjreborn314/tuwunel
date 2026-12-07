@@ -3,7 +3,8 @@ use std::collections::{HashMap, hash_map};
 use futures::FutureExt;
 use ruma::{EventId, OwnedEventId, RoomId, RoomVersionId, ServerName, events::StateEventType};
 use serde::Deserialize;
-use tuwunel_core::{Err, Result, debug, debug_warn, err, implement, matrix::Event};
+use tuwunel_core::{Err, Result, debug, debug_warn, err, implement};
+use tuwunel_matrix::Event;
 
 use crate::{
 	fetcher::{Op, Opts},
@@ -53,7 +54,7 @@ pub(super) async fn fetch_state(
 	let state_ids = pdu_ids.iter().map(AsRef::as_ref);
 	let state_vec = self
 		.fetch_auth(origin, room_id, state_ids, room_version, recursion_level)
-		.boxed()
+		.boxed() // cold arm: federation fallback
 		.await;
 
 	let mut state: HashMap<ShortStateKey, OwnedEventId> = HashMap::with_capacity(state_vec.len());

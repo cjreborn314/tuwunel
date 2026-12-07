@@ -1,8 +1,6 @@
 #![cfg(test)]
 
-use std::{
-	env::var, fs::remove_dir_all, net::TcpListener, path::PathBuf, process::id as process_id,
-};
+use std::{fs::remove_dir_all, net::TcpListener};
 
 use serde_json::{Value, json};
 use tuwunel::{Args, Runtime, Server, async_run, async_start, async_stop};
@@ -20,9 +18,27 @@ use tuwunel_core::{
 };
 use tuwunel_service::Services;
 
-use self::msc3664::{CONDITION_KIND, Client, highlighted, notified, register, wait_until_ready};
+use self::{
+	client::{Client, register, wait_until_ready},
+	msc3664::{CONDITION_KIND, highlighted, notified, public_room},
+};
 
+mod client;
 mod msc3664;
+
+#[expect(dead_code)] // Only the event PUT is used from the event add-on.
+#[path = "client/event.rs"]
+mod event;
+
+#[path = "client/get.rs"]
+mod get;
+
+#[expect(dead_code)] // Only the self-membership action is used from the add-on.
+#[path = "client/membership.rs"]
+mod membership;
+
+#[path = "client/put.rs"]
+mod put;
 
 const AUTHOR_TOKEN: &str = "msc3664-related-event-match-author-token";
 const READER_TOKEN: &str = "msc3664-related-event-match-reader-token";
@@ -42,18 +58,13 @@ fn reaction_to_my_message_notifies_me() -> Result {
 	let listener = TcpListener::bind(("127.0.0.1", 0))?;
 	let port = listener.local_addr()?.port();
 
-	let root = var("TMPDIR").unwrap_or_else(|_| "/nvme/target/tmp".into());
-	let db_path = PathBuf::from(root).join(format!("tuwunel-msc3664-reaction-{}", process_id()));
+	let db_path = Args::test_database_path("msc3664-reaction");
 
-	let mut args = Args::default_test(&["fresh", "cleanup"]);
-
-	args.option.extend([
-		format!("database_path={db_path:?}"),
-		"address=[\"127.0.0.1\"]".to_owned(),
-		format!("port={port}"),
-		"listening=true".to_owned(),
-		"msc3664_related_event_match=true".to_owned(),
-	]);
+	let args = Args::default_test(&["fresh", "cleanup"])
+		.with_database_path(&db_path)
+		.with_loopback_listener(port)
+		.with_option("listening=true")
+		.with_option("push.msc3664_related_event_match=true");
 
 	let runtime = Runtime::new(Some(&args))?;
 	let server = Server::new(Some(&args), Some(&runtime))?;
@@ -97,9 +108,9 @@ async fn exercise(services: &Services, base: &str) -> Result {
 
 	old_rulesets_gain_reply(services, &writer, &author).await?;
 
-	let room = writer.create_room().await?;
+	let room = writer.create_room(&public_room()).await?;
 
-	reader.join(&room).await?;
+	reader.act(&room, "join").await?;
 
 	if writer.condition_capability().await?.is_none() {
 		return Err!("the condition is evaluated but its capability is not advertised");
@@ -341,7 +352,7 @@ async fn cross_room_relations_are_not_followed(
 	author: &UserId,
 	room: &RoomId,
 ) -> Result {
-	let elsewhere = writer.create_room().await?;
+	let elsewhere = writer.create_room(&public_room()).await?;
 	let hidden = writer
 		.send(
 			&elsewhere,

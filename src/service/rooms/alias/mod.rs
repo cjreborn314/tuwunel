@@ -1,16 +1,19 @@
+#[cfg(test)]
+mod tests;
+
 use std::sync::Arc;
 
 use futures::{Stream, StreamExt};
 use ruma::{
-	OwnedRoomId, OwnedServerName, OwnedUserId, RoomAliasId, RoomId, RoomOrAliasId, UserId,
-	api::federation::query::get_room_information::v1::Request, events::StateEventType,
+	OwnedRoomId, OwnedServerName, OwnedUserId, RoomAliasId, RoomId, RoomOrAliasId, ServerName,
+	UserId, api::federation::query::get_room_information::v1::Request, events::StateEventType,
 };
 use tuwunel_core::{
-	Err, Result, err,
-	matrix::Event,
+	Err, Error, Result, err, implement,
 	utils::{ReadyExt, stream::TryIgnore},
 };
-use tuwunel_database::{Deserialized, Ignore, Interfix, Map};
+use tuwunel_database::{Deserialized, Ignore, Interfix, Map, Txn, serialize_key};
+use tuwunel_matrix::Event;
 
 use crate::appservice::RegistrationInfo;
 
@@ -40,6 +43,27 @@ impl crate::Service for Service {
 	fn name(&self) -> &str { crate::service::make_name(std::module_path!()) }
 }
 
+/// Refuses a user's alias creation when `allow_room_alias_creation` is off.
+///
+/// Appservices and server admins are exempt. Callers run it before creating
+/// anything, so a refusal leaves no room or alias behind.
+#[implement(Service)]
+#[tracing::instrument(skip(self, appservice_info), level = "trace")]
+pub async fn creation_check(
+	&self,
+	user_id: &UserId,
+	appservice_info: Option<&RegistrationInfo>,
+) -> Result {
+	if self.services.config.rooms.allow_alias_creation
+		|| appservice_info.is_some()
+		|| self.services.admin.user_is_admin(user_id).await
+	{
+		return Ok(());
+	}
+
+	Err!(Request(Forbidden("Room alias creation has been disabled.")))
+}
+
 impl Service {
 	pub fn set_alias(&self, alias: &RoomAliasId, room_id: &RoomId) -> Result {
 		self.check_alias_local(alias)?;
@@ -64,21 +88,28 @@ impl Service {
 
 		let count = self.services.globals.next_count();
 
-		let localpart = alias.alias();
+		let localpart = alias.alias().as_bytes();
+		let key = serialize_key((room_id, *count))?;
 
-		// Comes first as we don't want a stuck alias
-		self.db.alias_userid.insert(localpart, user_id);
-
-		self.db.alias_roomid.insert(localpart, room_id);
-
-		self.db
-			.aliasid_alias
-			.put_raw((room_id, *count), alias);
+		Txn::insert_each_slice(&[
+			(&self.db.alias_userid, localpart, user_id.as_bytes()),
+			(&self.db.alias_roomid, localpart, room_id.as_bytes()),
+			(&self.db.aliasid_alias, key.as_slice(), alias.as_bytes()),
+		])
+		.execute();
 
 		Ok(())
 	}
 
-	pub async fn remove_alias_by(&self, alias: &RoomAliasId, user_id: &UserId) -> Result {
+	/// Removes a local alias on a user's behalf and returns its room.
+	///
+	/// The user must be the alias creator, a server admin, or otherwise
+	/// permitted to change the room's canonical alias.
+	pub async fn remove_alias_by(
+		&self,
+		alias: &RoomAliasId,
+		user_id: &UserId,
+	) -> Result<OwnedRoomId> {
 		if !self.user_can_remove_alias(alias, user_id).await? {
 			return Err!(Request(Forbidden("User is not permitted to remove this alias.")));
 		}
@@ -86,25 +117,40 @@ impl Service {
 		self.remove_alias(alias).await
 	}
 
+	/// Removes a local alias from the directory and returns its room.
+	///
+	/// The returned id names the room the removed mapping pointed at, which a
+	/// caller cannot recover afterwards because the alias no longer resolves.
+	/// It comes back whether or not the alias was that room's canonical one.
 	#[tracing::instrument(skip(self))]
-	pub async fn remove_alias(&self, alias: &RoomAliasId) -> Result {
-		let alias = alias.alias();
-		let Ok(room_id) = self.db.alias_roomid.get(&alias).await else {
+	pub async fn remove_alias(&self, alias: &RoomAliasId) -> Result<OwnedRoomId> {
+		let localpart = alias.alias();
+		let Ok(room_id) = self
+			.db
+			.alias_roomid
+			.get(&localpart)
+			.await
+			.deserialized()
+		else {
 			return Err!(Request(NotFound("Alias does not exist or is invalid.")));
 		};
 
 		let prefix = (&room_id, Interfix);
+
+		// The row key carries the counter it was written under, so the row to drop is
+		// found by its value; deleting the prefix would take the room's other aliases.
 		self.db
 			.aliasid_alias
-			.keys_prefix_raw(&prefix)
+			.stream_prefix_raw(&prefix)
 			.ignore_err()
+			.ready_filter_map(|(key, stored)| stored.eq(alias.as_bytes()).then_some(key))
 			.ready_for_each(|key| self.db.aliasid_alias.remove(key))
 			.await;
 
-		self.db.alias_roomid.remove(alias.as_bytes());
-		self.db.alias_userid.remove(alias.as_bytes());
+		self.db.alias_roomid.remove(localpart.as_bytes());
+		self.db.alias_userid.remove(localpart.as_bytes());
 
-		Ok(())
+		Ok(room_id)
 	}
 
 	#[inline]
@@ -158,7 +204,8 @@ impl Service {
 			.services
 			.federation
 			.execute(server, request)
-			.await?;
+			.await
+			.map_err(|error| gateway_error(server, error))?;
 
 		Ok((response.room_id, response.servers))
 	}
@@ -305,5 +352,19 @@ impl Service {
 		}
 
 		Ok(())
+	}
+}
+
+/// Reports a failure to reach an alias's server as a gateway error.
+///
+/// A timeout reads as any other failure, because a 504 has clients repeat a
+/// join that already waited it out. A remote's own answer, a local refusal and
+/// a shutdown pass through unchanged. For an alias naming another server,
+/// `Error::Err` comes only from the resolver, for a failed address lookup.
+fn gateway_error(server: &ServerName, error: Error) -> Error {
+	match error {
+		| Error::Reqwest(_) | Error::Err(_) =>
+			err!(Request(ConnectionFailed("Failed to fetch alias from {server}."))),
+		| _ => error,
 	}
 }

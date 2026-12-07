@@ -1,3 +1,9 @@
+//! Retrieves older room history from federation and inserts validated events.
+//!
+//! Candidate servers are selected from trusted and room-related origins, while
+//! remote timestamp claims are checked against the ingested event. Backfilled
+//! events receive negative stream counts so they sort before normal history.
+
 use std::{collections::HashSet, iter::once, num::NonZeroUsize};
 
 use futures::{
@@ -12,11 +18,7 @@ use ruma::{
 use serde::Deserialize;
 use serde_json::value::RawValue as RawJsonValue;
 use tuwunel_core::{
-	Result, at, debug, debug_warn, implement, is_false,
-	matrix::{
-		event::Event,
-		pdu::{PduCount, PduId, RawPduId},
-	},
+	Err, Result, at, debug, debug_warn, implement, is_false,
 	utils::{
 		BoolExt, IterStream, ReadyExt,
 		future::{BoolExt as FutureBoolExt, TryExtExt},
@@ -24,6 +26,11 @@ use tuwunel_core::{
 	validated, warn,
 };
 use tuwunel_database::Json;
+use tuwunel_matrix::{
+	PduEvent,
+	event::Event,
+	pdu::{PduCount, PduId, RawPduId},
+};
 
 use super::{ExtractBody, bias_count};
 use crate::{
@@ -35,6 +42,10 @@ use crate::{
 /// Events requested per backfill batch.
 const BACKFILL_LIMIT: NonZeroUsize = NonZeroUsize::new(100).unwrap();
 
+const BACKFILL_ATTEMPT_LIMIT: NonZeroUsize = NonZeroUsize::new(5).unwrap();
+
+const BACKFILL_BATCH_ATTEMPTS: usize = 3;
+
 /// The `event_id` and timestamp parsed back out of an [`Op::TimestampToEvent`]
 /// fetch outcome.
 #[derive(Deserialize)]
@@ -43,15 +54,16 @@ struct TimestampHit {
 	origin_server_ts: MilliSecondsSinceUnixEpoch,
 }
 
+/// Attempts federation backfill when a request reaches local history's edge.
+///
+/// Backfill is skipped after the create event and for effectively empty rooms
+/// that are not world-readable. No candidate, a remote fetch failure, or an
+/// empty accepted chunk is treated as a successful best-effort outcome.
 #[implement(super::Service)]
 #[tracing::instrument(name = "backfill", level = "debug", skip(self))]
 pub async fn backfill_if_required(&self, room_id: &RoomId, from: PduCount) -> Result {
-	let (first_pdu_count, first_pdu) = self
-		.first_item_in_room(room_id)
-		.await
-		.expect("Room is not empty");
+	let (first_pdu_count, first_pdu) = self.first_item_in_room(room_id).await?;
 
-	// No backfill required, there are still events between them
 	if first_pdu_count < from {
 		return Ok(());
 	}
@@ -78,7 +90,7 @@ pub async fn backfill_if_required(&self, room_id: &RoomId, from: PduCount) -> Re
 		return Ok(());
 	}
 
-	let eligible = self.backfill_candidates(room_id).await;
+	let mut eligible = self.backfill_candidates(room_id).await;
 
 	let no_backfill = || {
 		warn!(%room_id, "No servers could backfill, but backfill was needed");
@@ -92,33 +104,52 @@ pub async fn backfill_if_required(&self, room_id: &RoomId, from: PduCount) -> Re
 		return no_backfill();
 	}
 
-	let opts = Opts::new(Op::Backfill, room_id.to_owned())
-		.event_id(first_pdu.event_id().to_owned())
-		.candidates(eligible)
-		.backfill_limit(BACKFILL_LIMIT);
+	for _ in 0..BACKFILL_BATCH_ATTEMPTS {
+		let opts = Opts::new(Op::Backfill, room_id.to_owned())
+			.event_id(first_pdu.event_id().to_owned())
+			.candidates(eligible.iter().cloned())
+			.attempt_limit(BACKFILL_ATTEMPT_LIMIT)
+			.backfill_limit(BACKFILL_LIMIT);
 
-	let Ok(outcome) = self
-		.services
-		.fetcher
-		.fetch(opts)
-		.inspect_err(|e| warn!(%room_id, "Backfilling failed: {e}"))
-		.await
-	else {
-		return no_backfill();
-	};
+		let Ok(outcome) = self.services.fetcher.fetch(opts).await else {
+			return no_backfill();
+		};
 
-	let pdus: Vec<Box<RawJsonValue>> = serde_json::from_slice(&outcome.bytes)?;
+		let pdus: Vec<Box<RawJsonValue>> = serde_json::from_slice(&outcome.bytes)?;
+		let batch_size = pdus.len();
+		let prepended = pdus
+			.into_iter()
+			.stream()
+			.fold(0_usize, async |prepended, pdu| {
+				let inserted = self
+					.backfill_pdu(room_id, &outcome.origin, pdu)
+					.await
+					.inspect_err(|e| debug_warn!(%room_id, %e, "Failed to add backfilled pdu"))
+					.unwrap_or(false);
 
-	pdus.into_iter()
-		.stream()
-		.for_each(async |pdu| {
-			self.backfill_pdu(room_id, &outcome.origin, pdu)
-				.await
-				.inspect_err(|e| debug_warn!(%room_id, "Failed to add backfilled pdu: {e}"))
-				.ok();
-		})
-		.await;
+				prepended.saturating_add(usize::from(inserted))
+			})
+			.await;
 
+		debug!(
+			%room_id,
+			origin = %outcome.origin,
+			batch_size,
+			prepended,
+			"Processed backfill response",
+		);
+
+		if prepended > 0 {
+			return Ok(());
+		}
+
+		eligible.retain(|server| server != &outcome.origin);
+		if eligible.is_empty() {
+			break;
+		}
+	}
+
+	warn!(%room_id, "Backfill was required but prepended no events");
 	Ok(())
 }
 
@@ -179,6 +210,8 @@ async fn backfill_candidates(&self, room_id: &RoomId) -> Candidates {
 		.services
 		.server
 		.config
+		.federation
+		.keys
 		.trusted_servers
 		.iter()
 		.map(ToOwned::to_owned)
@@ -200,6 +233,11 @@ async fn backfill_candidates(&self, room_id: &RoomId) -> Candidates {
 }
 
 #[implement(super::Service)]
+/// Finds the nearest event to a timestamp with a federation fallback.
+///
+/// The local answer is retained unless a closer remote claim can be ingested.
+/// The ingested event must belong to this room and its actual timestamp must
+/// remain on the requested side of the query.
 pub async fn get_event_id_near_ts_with_fallback(
 	&self,
 	room_id: &RoomId,
@@ -208,7 +246,6 @@ pub async fn get_event_id_near_ts_with_fallback(
 ) -> Result<(MilliSecondsSinceUnixEpoch, OwnedEventId)> {
 	let local = self.get_event_id_near_ts(room_id, ts, dir).await;
 
-	// Federate on a local miss, or a forward hit at the start edge of our history.
 	let federate = match &local {
 		| Err(_) => true,
 		| Ok((_, event_id)) =>
@@ -220,6 +257,7 @@ pub async fn get_event_id_near_ts_with_fallback(
 	}
 
 	let candidates = self.backfill_candidates(room_id).await;
+
 	if candidates.is_empty() {
 		return local;
 	}
@@ -239,7 +277,6 @@ pub async fn get_event_id_near_ts_with_fallback(
 		return local;
 	};
 
-	// Keep the local hit when it is no farther from the timestamp than the remote.
 	if let Ok((local_ts, local_id)) = &local
 		&& !nearer(dir, origin_server_ts, *local_ts)
 	{
@@ -247,15 +284,34 @@ pub async fn get_event_id_near_ts_with_fallback(
 	}
 
 	// Fail closed: an un-ingested event can't be visibility-checked, so keep local.
-	let Ok(()) = self
+	let Ok(pdu) = self
 		.backfill_event(room_id, &event_id, &outcome.origin)
+		.inspect_err(|e| debug_warn!(%room_id, error = ?e, "timestamp fallback backfill failed"))
 		.await
-		.inspect_err(|e| debug_warn!(%room_id, "timestamp fallback backfill failed: {e}"))
 	else {
 		return local;
 	};
 
-	Ok((origin_server_ts, event_id))
+	let actual_ts = pdu.origin_server_ts();
+	let matches_direction = match dir {
+		| Direction::Forward => actual_ts >= ts,
+		| Direction::Backward => actual_ts <= ts,
+	};
+
+	if actual_ts != origin_server_ts || !matches_direction {
+		debug_warn!(
+			%room_id,
+			%event_id,
+			?dir,
+			?ts,
+			?origin_server_ts,
+			?actual_ts,
+			"timestamp fallback claim was inconsistent with the ingested event"
+		);
+		return local;
+	}
+
+	Ok((actual_ts, event_id))
 }
 
 #[implement(super::Service)]
@@ -267,7 +323,6 @@ async fn is_start_edge_hit(&self, room_id: &RoomId, event_id: &EventId) -> bool 
 		})
 }
 
-/// Whether `a` is nearer the queried timestamp than `b` for a search in `dir`.
 fn nearer(dir: Direction, a: MilliSecondsSinceUnixEpoch, b: MilliSecondsSinceUnixEpoch) -> bool {
 	match dir {
 		| Direction::Forward => a < b,
@@ -281,7 +336,7 @@ async fn backfill_event(
 	room_id: &RoomId,
 	event_id: &EventId,
 	origin: &ServerName,
-) -> Result {
+) -> Result<PduEvent> {
 	let opts = Opts::new(Op::Backfill, room_id.to_owned())
 		.event_id(event_id.to_owned())
 		.candidates([origin.to_owned()])
@@ -291,22 +346,44 @@ async fn backfill_event(
 
 	let pdus: Vec<Box<RawJsonValue>> = serde_json::from_slice(&outcome.bytes)?;
 
-	pdus.into_iter()
+	let ingestion = pdus
+		.into_iter()
 		.stream()
-		.for_each(async |pdu| {
-			self.backfill_pdu(room_id, &outcome.origin, pdu)
-				.await
-				.inspect_err(|e| debug_warn!(%room_id, "Failed to add backfilled pdu: {e}"))
-				.ok();
+		.fold(Ok(()), async |prior, pdu| {
+			let current = self
+				.backfill_pdu(room_id, &outcome.origin, pdu)
+				.map_ok(|_| ())
+				.inspect_err(
+					|e| debug_warn!(%room_id, error = ?e, "Failed to add backfilled pdu"),
+				)
+				.await;
+
+			prior.and(current)
 		})
 		.await;
 
-	Ok(())
+	match self.get_pdu_count(event_id).await {
+		| Err(error) => ingestion.and(Err(error)),
+		| Ok(_) => {
+			let pdu = self.get_pdu(event_id).await?;
+
+			if pdu.room_id() != room_id {
+				return Err!(Request(NotFound(
+					"Timestamp fallback target belongs to another room."
+				)));
+			}
+
+			Ok(pdu)
+		},
+	}
 }
 
-/// Fetch a single event we have not received over federation and persist it via
-/// the backfill path, so a subsequent local lookup resolves it. Checks are off:
-/// `backfill_pdu` performs full signature, hash, and auth validation itself.
+/// Fetches one remote event and persists it through the backfill path.
+///
+/// Fetcher checks are disabled only for retrieval; `backfill_pdu`
+/// performs signature, hash, and authorization validation. An event already
+/// accepted completes successfully without another insertion, while a stored
+/// outlier is still validated and promoted.
 #[implement(super::Service)]
 #[tracing::instrument(skip(self), level = "debug")]
 pub async fn fetch_remote_event(&self, room_id: &RoomId, event_id: &EventId) -> Result {
@@ -319,9 +396,17 @@ pub async fn fetch_remote_event(&self, room_id: &RoomId, event_id: &EventId) -> 
 	let pdu: Box<RawJsonValue> = serde_json::from_slice(&outcome.bytes)?;
 
 	self.backfill_pdu(room_id, &outcome.origin, pdu)
-		.await
+		.await?;
+
+	Ok(())
 }
 
+/// Validates and inserts one remotely supplied event as backfilled history.
+///
+/// An already accepted duplicate returns `false` without insertion. A new event
+/// or stored outlier receives a negative backfill count, moves to accepted
+/// storage, updates its timestamp and ID indexes, and adds searchable message
+/// or topic content.
 #[implement(super::Service)]
 #[tracing::instrument(skip(self, pdu), level = "debug")]
 pub async fn backfill_pdu(
@@ -329,7 +414,7 @@ pub async fn backfill_pdu(
 	room_id: &RoomId,
 	origin: &ServerName,
 	pdu: Box<RawJsonValue>,
-) -> Result {
+) -> Result<bool> {
 	let parsed = self
 		.services
 		.event_handler
@@ -355,7 +440,7 @@ pub async fn backfill_pdu(
 
 	// Bail if the PDU already exists; a duplicate insertion is not good.
 	if existed {
-		return Ok(());
+		return Ok(false);
 	}
 
 	let pdu = self.get_pdu(&event_id);
@@ -391,8 +476,7 @@ pub async fn backfill_pdu(
 
 	match pdu.kind {
 		| TimelineEventType::RoomMessage => {
-			let content: ExtractBody = pdu.get_content()?;
-			if let Some(body) = content.body {
+			if let Ok(ExtractBody { body: Some(body) }) = pdu.get_content() {
 				self.services
 					.search
 					.index_pdu(shortroomid, &pdu_id, &body);
@@ -410,7 +494,7 @@ pub async fn backfill_pdu(
 	drop(mutex_lock);
 
 	debug!("Prepended backfill pdu");
-	Ok(())
+	Ok(true)
 }
 
 #[implement(super::Service)]

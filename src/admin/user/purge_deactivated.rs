@@ -57,6 +57,7 @@ pub(super) async fn purge_deactivated(&self, confirm: bool) -> Result {
 
 	let mut media = 0_usize;
 	for user_id in &eligible {
+		services.profile.clear_profile_keys(user_id).await?;
 		media = media.saturating_add(
 			services
 				.media
@@ -87,7 +88,6 @@ pub(super) async fn purge_deactivated(&self, confirm: bool) -> Result {
 			.account_data
 			.erase_user(user_id, None)
 			.await;
-		services.profile.clear_profile_keys(user_id).await;
 		services.users.purge_account(user_id).await;
 	}
 

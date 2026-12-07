@@ -1,15 +1,18 @@
 use axum::extract::State;
 use futures::StreamExt;
 use ruma::{
+	UserId,
 	api::client::profile::{
-		PropagateTo, delete_profile_field, get_profile, get_profile_field, set_profile_field,
+		PropagateTo, delete_profile_field, get_profile,
+		get_profile_field::{self, v3::Response as GetProfileFieldResponse},
+		set_profile_field,
 	},
-	profile::ProfileFieldValue,
+	profile::{ProfileFieldName, ProfileFieldValue},
 };
-use tuwunel_core::{Err, Result, err};
-use tuwunel_service::{presence::Ping, profile::Propagation};
+use tuwunel_core::{Err, Result, err, utils::BoolExt};
+use tuwunel_service::{Services, presence::Ping, profile::Propagation};
 
-use crate::{ClientIp, Ruma};
+use crate::{ClientIp, Ruma, utils::may_set_profile_field};
 
 /// Resolve a `PropagateTo` request value against the server default.
 ///
@@ -33,6 +36,8 @@ pub(crate) async fn get_profile_route(
 	State(services): State<crate::State>,
 	body: Ruma<get_profile::v3::Request>,
 ) -> Result<get_profile::v3::Response> {
+	shared_rooms_check(&services, &body, &body.user_id).await?;
+
 	if !services.globals.user_is_local(&body.user_id) {
 		services
 			.profile
@@ -61,10 +66,14 @@ pub(crate) async fn get_profile_route(
 ///
 /// - If user is on another server and we do not have a local copy already fetch
 ///   `timezone` over federation
+/// - An unset `displayname` or `avatar_url` is a 200 with the field omitted, as
+///   before Matrix 1.16; other unset fields are a 404 per MSC4133.
 pub(crate) async fn get_profile_field_route(
 	State(services): State<crate::State>,
 	body: Ruma<get_profile_field::v3::Request>,
-) -> Result<get_profile_field::v3::Response> {
+) -> Result<GetProfileFieldResponse> {
+	shared_rooms_check(&services, &body, &body.user_id).await?;
+
 	if !services.globals.user_is_local(&body.user_id) {
 		services
 			.profile
@@ -78,18 +87,30 @@ pub(crate) async fn get_profile_field_route(
 		return Err!(Request(NotFound("Profile was not found.")));
 	}
 
+	let legacy =
+		matches!(body.field, ProfileFieldName::AvatarUrl | ProfileFieldName::DisplayName);
+
 	let value = services
 		.profile
 		.profile_key(&body.user_id, &body.field)
-		.await?;
+		.await
+		.map(Some)
+		.or_else(|error| {
+			(legacy && error.is_not_found())
+				.then_some(None)
+				.ok_or(error)
+		})?
+		.map(|value| ProfileFieldValue::new(body.field.as_str(), value))
+		.transpose()
+		.map_err(|_| {
+			err!(Database(error!(
+				user_id = %body.user_id,
+				key = %body.field,
+				"Invalid json in database profile value",
+			)))
+		})?;
 
-	let profile_value = ProfileFieldValue::new(body.field.as_str(), value).map_err(|_| {
-		err!(Database(
-			error!(user_id = %body.user_id, key = %body.field, "Invalid json in database profile value")
-		))
-	})?;
-
-	Ok(get_profile_field::v3::Response { value: Some(profile_value) })
+	Ok(GetProfileFieldResponse { value })
 }
 
 /// # `PUT /_matrix/client/v3/profile/{user_id}/{field}`
@@ -105,6 +126,9 @@ pub(crate) async fn set_profile_field_route(
 	body: Ruma<set_profile_field::v3::Request>,
 ) -> Result<set_profile_field::v3::Response> {
 	let sender_user = body.sender_user();
+	let field = body.value.field_name();
+
+	field_check(&services, &body, &field).await?;
 
 	if *sender_user != body.user_id
 		&& !body
@@ -121,7 +145,7 @@ pub(crate) async fn set_profile_field_route(
 		.profile
 		.set_profile_keys(
 			&body.user_id,
-			&[(body.value.field_name(), Some(body.value.value().into_owned()))],
+			&[(field, Some(body.value.value().into_owned()))],
 			Some(propagation),
 		)
 		.await?;
@@ -154,6 +178,8 @@ pub(crate) async fn delete_profile_field_route(
 ) -> Result<delete_profile_field::v3::Response> {
 	let sender_user = body.sender_user();
 
+	field_check(&services, &body, &body.field).await?;
+
 	if *sender_user != body.user_id
 		&& !body
 			.appservice_info
@@ -184,4 +210,55 @@ pub(crate) async fn delete_profile_field_route(
 		.await?;
 
 	Ok(delete_profile_field::v3::Response {})
+}
+
+/// Refuses a profile read withheld by
+/// `profile.limit_requests_to_users_who_share_rooms`.
+///
+/// Appservices and a user reading their own profile are exempt. The refusal
+/// precedes the existence check, so it discloses nothing about the profile.
+async fn shared_rooms_check<T>(services: &Services, body: &Ruma<T>, user_id: &UserId) -> Result
+where
+	T: Sync,
+{
+	if services
+		.config
+		.profile
+		.limit_requests_to_users_who_share_rooms
+		.is_false()
+		|| body.appservice_info.is_some()
+	{
+		return Ok(());
+	}
+
+	let visible = match body.sender_user.as_deref() {
+		| None => false,
+		| Some(sender_user) if sender_user == user_id => true,
+		| Some(sender_user) =>
+			services
+				.state_cache
+				.user_sees_user(sender_user, user_id)
+				.await,
+	};
+
+	visible
+		.into_option()
+		.ok_or_else(|| err!(Request(Forbidden("Profile isn't available."))))
+}
+
+/// Refuses a profile field change withheld by `profile.enable_set_displayname`
+/// or `profile.enable_set_avatar_url`.
+///
+/// `may_set_profile_field` decides which fields are gated and who is exempt.
+async fn field_check<T>(services: &Services, body: &Ruma<T>, field: &ProfileFieldName) -> Result
+where
+	T: Sync,
+{
+	let is_admin = || services.admin.user_is_admin(body.sender_user());
+
+	if may_set_profile_field(services, body, field, is_admin).await {
+		return Ok(());
+	}
+
+	Err!(Request(Forbidden("Setting the {field} field has been disabled.")))
 }

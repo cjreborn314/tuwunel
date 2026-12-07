@@ -32,21 +32,40 @@ by the checks further down this page.
 
 The default feature set includes `io_uring` and `systemd`, both of which are
 Linux only. Every FreeBSD build therefore has to opt out of the defaults and
-name its features explicitly:
+name its features explicitly.
+
+The list below is the default set with `io_uring` and `systemd` removed.
+
+> [!NOTE]
+> The features added to the default set in 2.0 have not yet been tested on
+> FreeBSD.
 
 ```
 brotli_compression
+bzip2_compression
+console
+cpu_affinity
+direct_tls
 element_hacks
+email
+gcs_storage
 gzip_compression
 jemalloc
 jemalloc_conf
+jwt_login
+ldap
+lz4_compression
+markdown
+mas
 media_thumbnail
+oidc
 release_max_log_level
+s3_storage
+sentry_telemetry
+synapse_admin
 url_preview
 zstd_compression
 ```
-
-That is the default set with `io_uring` and `systemd` removed.
 
 
 ## RocksDB on arm64
@@ -128,7 +147,7 @@ for you here.
 export LIBCLANG_PATH=/usr/local/llvm21/lib
 
 cargo build --release -p tuwunel --no-default-features \
-    --features brotli_compression,element_hacks,gzip_compression,jemalloc,jemalloc_conf,media_thumbnail,release_max_log_level,url_preview,zstd_compression
+    --features brotli_compression,bzip2_compression,console,cpu_affinity,direct_tls,element_hacks,email,gcs_storage,gzip_compression,jemalloc,jemalloc_conf,jwt_login,ldap,lz4_compression,markdown,mas,media_thumbnail,oidc,release_max_log_level,s3_storage,sentry_telemetry,synapse_admin,url_preview,zstd_compression
 ```
 
 A cold build took about 17 minutes on 8 jobs on `aarch64`, and about 33 minutes
@@ -166,20 +185,6 @@ database_path = "/var/db/tuwunel"
 ```sh
 tuwunel -c /usr/local/etc/tuwunel/tuwunel.toml
 ```
-
-### The jemalloc notice
-
-Every invocation, `--version` included, prints one line to standard error:
-
-```
-<jemalloc>: option background_thread currently supports pthread only
-```
-
-Tuwunel compiles a `malloc_conf` string into the binary that asks for
-`background_thread:true`. FreeBSD's jemalloc does not implement that option and
-says so. The option is ignored and nothing else changes, so the notice is
-cosmetic. Building without the `jemalloc_conf` feature silences it, at the cost
-of the rest of the tuned allocator configuration.
 
 
 ## Running under rc.d

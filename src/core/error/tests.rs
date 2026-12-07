@@ -1,4 +1,4 @@
-use std::borrow::Cow;
+use std::{borrow::Cow, fmt::Error as FmtError, io::Error as IoError};
 
 use http::StatusCode;
 use ruma::{
@@ -12,9 +12,23 @@ use ruma::{
 	},
 };
 
-use super::{Error, response::ruma_error_kind};
+use super::{Error, error_chain, response::ruma_error_kind};
 
 const REMOTE_MESSAGE: &str = "your session was revoked";
+
+#[test]
+fn database_details_are_withheld() {
+	let message = message_of(Error::Database("room state key leaked".into()));
+
+	assert_eq!(message, "Database error occurred.");
+}
+
+#[test]
+fn io_details_are_withheld() {
+	let message = message_of(Error::Io(IoError::other("storage path leaked")));
+
+	assert_eq!(message, "I/O error occurred.");
+}
 
 #[test]
 fn a_remote_unknown_token_is_withheld() {
@@ -27,7 +41,7 @@ fn a_remote_unknown_token_is_withheld() {
 #[test]
 fn our_own_unknown_token_still_reaches_the_client() {
 	let ours = [
-		Error::BadRequest(unknown_token(), "Unknown access token."),
+		Error::unknown_token(false, "Unknown access token."),
 		Error::Request(unknown_token(), Cow::Borrowed(""), StatusCode::UNAUTHORIZED),
 	];
 
@@ -51,6 +65,21 @@ fn a_locked_account_error_carries_a_401() {
 
 		assert_eq!(status, StatusCode::UNAUTHORIZED, "MSC3939 requires 401 for a locked account");
 		assert_eq!(kind, ErrorKind::UserLocked);
+	}
+}
+
+#[test]
+fn a_suspended_account_error_carries_a_403() {
+	let ours = [
+		Error::BadRequest(ErrorKind::UserSuspended, "This account has been suspended."),
+		Error::Request(ErrorKind::UserSuspended, Cow::Borrowed(""), StatusCode::BAD_REQUEST),
+	];
+
+	for error in ours {
+		let (status, kind) = client_response(error);
+
+		assert_eq!(status, StatusCode::FORBIDDEN, "suspended accounts require 403");
+		assert_eq!(kind, ErrorKind::UserSuspended);
 	}
 }
 
@@ -112,6 +141,27 @@ fn a_relayed_error_attributes_the_remote() {
 	assert!(
 		message.contains("remote.example"),
 		"a relayed message carries the remote's own text, so it must name whose it is"
+	);
+}
+
+#[test]
+fn a_single_error_chain_has_no_separator() {
+	assert_eq!(
+		error_chain(&FmtError),
+		FmtError.to_string(),
+		"a lone error is its own display text"
+	);
+}
+
+#[test]
+fn an_error_chain_separates_its_source() {
+	let source = IoError::other(FmtError);
+	let error = Error::Io(source);
+
+	assert_eq!(
+		error_chain(&error),
+		format!("{error}; caused by: {FmtError}"),
+		"a source is appended behind the separator"
 	);
 }
 

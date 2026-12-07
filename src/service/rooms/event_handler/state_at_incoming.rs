@@ -1,23 +1,31 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::atomic::AtomicBool};
 
-use futures::{FutureExt, StreamExt, TryFutureExt, TryStreamExt, future::try_join};
+use futures::{
+	FutureExt, StreamExt, TryFutureExt, TryStreamExt,
+	future::{join, try_join},
+};
 use ruma::{EventId, OwnedEventId, RoomId, RoomVersionId};
 use tuwunel_core::{
-	Result, apply, debug, debug_warn, err, implement,
-	matrix::Event,
+	Error, Result, debug, debug_warn, err, implement,
+	itertools::Itertools,
 	ref_at, trace,
 	utils::{
 		option::OptionExt,
-		stream::{
-			BroadbandExt, IterStream, ReadyExt, TryBroadbandExt, TryWidebandExt, WidebandExt,
-		},
+		stream::{BroadbandExt, IterStream, ReadyExt, TryBroadbandExt, WidebandExt},
 	},
 };
-
-use crate::rooms::{
-	short::{ShortStateHash, ShortStateKey},
-	state_res::{AuthSet, StateMap},
+use tuwunel_matrix::{
+	Event,
+	pdu::check_room_id,
+	room::state::resolution::{AuthSet, StateMap},
 };
+
+use crate::rooms::short::{ShortStateHash, ShortStateKey};
+
+enum ForkError {
+	State(Error),
+	Chain(Error),
+}
 
 // TODO: if we know the prev_events of the incoming event we can avoid the
 #[implement(super::Service)]
@@ -44,7 +52,7 @@ where
 		.services
 		.state
 		.pdu_shortstatehash(prev_event_id)
-		.inspect_err(|e| debug_warn!(?prev_event_id, "Missing state at prev_event: {e}"))
+		.inspect_err(|e| debug_warn!(?prev_event_id, %e, "Missing state at prev_event."))
 		.await
 	else {
 		return Ok(None);
@@ -61,11 +69,29 @@ where
 	let state = self
 		.services
 		.state_accessor
-		.state_full_ids(prev_event_sstatehash)
-		.collect::<HashMap<_, _>>()
+		.state_full_ids_strict(prev_event_sstatehash)
+		.try_collect::<HashMap<_, _>>()
+		.map(|state| {
+			state
+				.inspect_err(|error| {
+					debug_warn!(
+						%prev_event_id,
+						?prev_event_sstatehash,
+						%error,
+						"Failed to materialize state at prev_event.",
+					);
+				})
+				.ok()
+		})
 		.map(Ok);
 
-	let (prev_event, mut state) = try_join(prev_event, state).await?;
+	let (prev_event, state) = try_join(prev_event, state).await?;
+
+	check_room_id(&prev_event, incoming_pdu.room_id())?;
+
+	let Some(mut state) = state else {
+		return Ok(None);
+	};
 
 	debug!(
 		?prev_event_id,
@@ -74,6 +100,10 @@ where
 		"Resolved state at prev_event.",
 	);
 
+	// Every event holding a `shorteventid_shortstatehash` row passed spec check 5
+	// (auth against the state at its own position) as a hard reject; soft failure
+	// (spec check 6) still writes the row, so soft-failed events are valid fold
+	// inputs while positionally rejected events never gain a row.
 	if let Some(state_key) = prev_event.state_key() {
 		let prev_event_type = prev_event.event_type().to_cow_str().into();
 
@@ -117,7 +147,7 @@ where
 	);
 
 	trace!("Calculating extremity statehashes...");
-	let Ok(extremity_sstatehashes) = incoming_pdu
+	let Ok(prevs) = incoming_pdu
 		.prev_events()
 		.try_stream()
 		.broad_and_then(|prev_event_id| {
@@ -129,32 +159,50 @@ where
 			let prev_event = self.services.timeline.get_pdu(prev_event_id);
 
 			try_join(sstatehash, prev_event).inspect_err(move |e| {
-				debug_warn!(?prev_event_id, "Missing state at prev_event: {e}");
+				debug_warn!(?prev_event_id, %e, "Missing state at prev_event.");
 			})
 		})
-		.try_collect::<HashMap<_, _>>()
+		.try_collect::<Vec<_>>()
 		.await
 	else {
 		return Ok(None);
 	};
 
 	trace!("Calculating fork states...");
-	let (fork_states, auth_chain_sets) = extremity_sstatehashes
+	prevs
+		.iter()
+		.try_for_each(|(_, pdu)| check_room_id(pdu, room_id))?;
+
+	let forks = prevs
 		.into_iter()
-		.try_stream()
-		.wide_and_then(|(sstatehash, prev_event)| {
+		.sorted_unstable_by(|a, b| fork_identity(a).cmp(&fork_identity(b)))
+		.dedup_by(|a, b| fork_identity(a) == fork_identity(b))
+		.stream()
+		.wide_then(|(sstatehash, prev_event)| {
 			self.state_at_incoming_fork(room_id, room_version, sstatehash, prev_event)
 		})
-		.try_collect()
-		.map_ok(Vec::into_iter)
-		.map_ok(Iterator::unzip)
-		.map_ok(apply!(2, Vec::into_iter))
-		.map_ok(apply!(2, IterStream::stream))
+		.map(|fork| match fork {
+			| Ok(fork) => Ok(Ok(fork)),
+			| Err(ForkError::State(error)) => Ok(Err(error)),
+			| Err(ForkError::Chain(error)) => Err(error),
+		})
+		.try_collect::<Vec<_>>()
 		.await?;
+
+	let Ok((fork_states, auth_chain_sets)): Result<(Vec<_>, Vec<_>)> = forks
+		.into_iter()
+		.process_results(|complete| complete.unzip())
+		.inspect_err(|error| debug_warn!(%error, "Failed to materialize sibling fork state."))
+	else {
+		return Ok(None);
+	};
+
+	let fork_states = fork_states.into_iter().stream();
+	let auth_chain_sets = auth_chain_sets.into_iter().stream();
 
 	trace!("Resolving state");
 	let Ok(new_state) = self
-		.state_resolution(room_id, room_version, fork_states, auth_chain_sets)
+		.state_resolution(room_id, room_version, fork_states, auth_chain_sets, None)
 		.inspect_ok(|_| trace!("State resolution done."))
 		.await
 	else {
@@ -178,6 +226,24 @@ where
 		.await
 }
 
+/// The fork a prev event contributes to resolution.
+///
+/// A prev's snapshot is the state before it, so a state prev also carries its
+/// own event; siblings sharing a snapshot share a fork only when neither sets
+/// state.
+fn fork_identity<Pdu>(
+	(sstatehash, prev_event): &(ShortStateHash, Pdu),
+) -> (ShortStateHash, Option<&EventId>)
+where
+	Pdu: Event,
+{
+	let leaf = prev_event
+		.state_key()
+		.map(|_| prev_event.event_id());
+
+	(*sstatehash, leaf)
+}
+
 #[implement(super::Service)]
 #[tracing::instrument(
 	name = "fork",
@@ -194,10 +260,14 @@ async fn state_at_incoming_fork<Pdu>(
 	room_version: &RoomVersionId,
 	sstatehash: ShortStateHash,
 	prev_event: Pdu,
-) -> Result<(StateMap<OwnedEventId>, AuthSet<OwnedEventId>)>
+) -> Result<(StateMap<OwnedEventId>, AuthSet<OwnedEventId>), ForkError>
 where
 	Pdu: Event,
 {
+	// Every event holding a `shorteventid_shortstatehash` row passed spec check 5
+	// (auth against the state at its own position) as a hard reject; soft failure
+	// (spec check 6) still writes the row, so soft-failed events are valid fold
+	// inputs while positionally rejected events never gain a row.
 	let leaf = prev_event
 		.state_key()
 		.map_stream(async |state_key| {
@@ -212,12 +282,19 @@ where
 			(shortstatekey, event_id.to_owned())
 		});
 
-	let leaf_state_after_event: Vec<_> = self
+	let snapshot = self
 		.services
 		.state_accessor
-		.state_full_ids(sstatehash)
-		.chain(leaf)
-		.collect()
+		.state_full_ids_complete(sstatehash)
+		.map_err(ForkError::State)
+		.await?;
+
+	// The leaf goes last so `fork_state` lets it replace the snapshot's entry.
+	let leaf_state_after_event = leaf
+		.ready_fold(snapshot, |mut state, entry| {
+			state.push(entry);
+			state
+		})
 		.await;
 
 	trace!(
@@ -236,19 +313,25 @@ where
 		.map(ref_at!(1))
 		.map(AsRef::as_ref);
 
-	try_join(
-		self.fork_state(state).map(Ok),
-		self.fork_chain(room_id, room_version, starting_events),
-	)
-	.await
+	let (state, chain) =
+		join(self.fork_state(state), self.fork_chain(room_id, room_version, starting_events))
+			.await;
+
+	let chain = chain.map_err(ForkError::Chain)?;
+	let state = state.map_err(ForkError::State)?;
+
+	Ok((state, chain))
 }
 
 /// Converts one fork branch from short state keys to typed state keys.
 ///
 /// A later duplicate state key replaces an earlier entry. Short state key
-/// lookup failures are omitted.
+/// lookup failures are returned without constructing a partial map.
 #[implement(super::Service)]
-pub(super) async fn fork_state<'a, State>(&'a self, state: State) -> StateMap<OwnedEventId>
+pub(super) async fn fork_state<'a, State>(
+	&'a self,
+	state: State,
+) -> Result<StateMap<OwnedEventId>>
 where
 	State: Iterator<Item = (ShortStateKey, &'a OwnedEventId)> + Send + 'a,
 {
@@ -260,15 +343,14 @@ where
 				.get_statekey_from_short(k)
 				.map_ok(|(ty, sk)| ((ty, sk), id.clone()))
 		})
-		.ready_filter_map(Result::ok)
-		.collect()
+		.try_collect()
 		.await
 }
 
 /// Collects the full auth chain for one fork branch.
 ///
-/// The ids are distinct as [`AuthSet::from_distinct`] requires: the chain
-/// walk dedups short ids and the short-to-event-id mapping is injective.
+/// The chain walk dedups short ids, so the ids are distinct unless a damaged
+/// short-id mapping repeats one, which the auth difference counts once.
 /// Iteration order is arbitrary.
 #[implement(super::Service)]
 pub(super) async fn fork_chain<'a, Events>(
@@ -283,6 +365,29 @@ where
 	self.services
 		.auth_chain
 		.event_ids_iter(room_id, room_version, starting_events)
+		.try_collect()
+		.map_ok(AuthSet::from_distinct)
+		.await
+}
+
+/// Collects the strict full auth chain for one fork branch.
+///
+/// The shared completeness flag is cleared when a polled chain source cannot
+/// be loaded.
+#[implement(super::Service)]
+pub(super) async fn fork_chain_strict<'a, Events>(
+	&'a self,
+	room_id: &'a RoomId,
+	room_version: &'a RoomVersionId,
+	starting_events: Events,
+	complete: &'a AtomicBool,
+) -> Result<AuthSet<OwnedEventId>>
+where
+	Events: Iterator<Item = &'a EventId> + Clone + ExactSizeIterator + Send + 'a,
+{
+	self.services
+		.auth_chain
+		.event_ids_iter_strict(room_id, room_version, starting_events, complete)
 		.try_collect()
 		.map_ok(AuthSet::from_distinct)
 		.await

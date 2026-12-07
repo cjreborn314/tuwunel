@@ -390,12 +390,13 @@ async fn import_user(ctx: &Context<'_>, user: &ExportUser, stats: &mut Stats) ->
 		let algorithm = to_raw(&backup.algorithm)?;
 		services
 			.key_backups
-			.import_backup(user_id, &backup.version, &algorithm)?;
+			.import_backup(user_id, &backup.version, &algorithm)
+			.await?;
 
 		for session in &backup.sessions {
 			services
 				.key_backups
-				.add_key(
+				.import_key(
 					user_id,
 					&backup.version,
 					&session.room_id,
@@ -468,7 +469,7 @@ async fn import_device(
 		services
 			.users
 			.add_device_keys(user_id, device_id, &to_raw(device_keys)?)
-			.await;
+			.await?;
 
 		stats.device_keys = stats.device_keys.saturating_add(1);
 	}
@@ -486,7 +487,7 @@ async fn import_device(
 				user_id,
 				device_id,
 				&one_time_keys,
-				services.config.one_time_key_limit,
+				services.config.encryption.one_time_key_limit,
 			)
 			.await?;
 

@@ -18,7 +18,7 @@ pub(super) async fn room_delete(&self, room_id: OwnedRoomId, force: bool) -> Res
 
 	self.services
 		.delete
-		.delete_room_as(&room_id, force, None, state_lock)
+		.delete_room(&room_id, force, state_lock)
 		.await?;
 
 	self.write_str("Successfully deleted the room from our database.")

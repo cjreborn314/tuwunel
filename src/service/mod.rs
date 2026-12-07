@@ -1,10 +1,11 @@
 #![expect(refining_impl_trait)]
 
 mod manager;
-pub(crate) mod migrations;
 mod once_services;
 mod service;
 pub mod services;
+#[cfg(test)]
+mod test_utils;
 
 pub mod account_data;
 pub mod admin;
@@ -12,13 +13,17 @@ pub mod appservice;
 pub mod client;
 pub mod config;
 pub mod deactivate;
+pub mod delayed_events;
 pub mod emergency;
 pub mod federation;
 pub mod fetcher;
 pub mod globals;
+pub mod integrity;
 pub mod key_backups;
+pub mod login_ratelimit;
 pub mod media;
 pub mod membership;
+pub mod migrations;
 pub mod oauth;
 pub mod presence;
 pub mod profile;
@@ -28,6 +33,7 @@ pub mod rendezvous;
 pub mod resolver;
 pub mod rooms;
 pub mod sending;
+#[cfg_attr(not(feature = "email"), path = "sendmail/stub.rs")]
 pub mod sendmail;
 pub mod server_keys;
 pub mod storage;
@@ -35,6 +41,7 @@ pub mod sync;
 pub mod tasks;
 pub mod threepid;
 pub mod transaction_ids;
+pub mod turn;
 pub mod uiaa;
 pub mod users;
 

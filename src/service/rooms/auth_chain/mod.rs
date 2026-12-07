@@ -1,3 +1,10 @@
+//! Resolves and caches transitive authorization-event ancestry.
+//!
+//! Traversals operate on short event IDs, enforce room membership on cache
+//! misses, and store complete chains for repeated starting sets. Public stream
+//! adapters translate the results back to event IDs with tolerant or explicit
+//! completeness reporting.
+
 use std::{
 	collections::{BTreeSet, HashSet},
 	iter::once,
@@ -21,20 +28,27 @@ use serde::Deserialize;
 use tuwunel_core::{
 	Err, Result, at, debug, debug_error, err, implement,
 	itertools::Itertools,
-	matrix::room_version,
-	pdu::AuthEvents,
 	smallvec::SmallVec,
 	trace,
 	utils::{
-		IterStream,
+		BoolExt, IterStream,
 		stream::{BroadbandExt, ReadyExt, TryExpect, automatic_width},
 	},
 	validated, warn,
 };
 use tuwunel_database::Map;
+use tuwunel_matrix::{pdu::AuthEvents, room_version};
 
 use crate::rooms::short::ShortEventId;
 
+/// Computes transitive authorization chains and maintains their persistent cache.
+///
+/// Starting events are distributed across a fixed number of buckets before
+/// traversal. Only complete cache-miss walks are written. Existing cache hits
+/// are trusted without rechecking completeness, so historical or
+/// downgrade-written rows can still supply partial chains until they expire or
+/// are cleared. Combined bucket results are sorted and deduplicated by short
+/// event ID rather than graph order.
 pub struct Service {
 	services: Arc<crate::services::OnceServices>,
 	db: Data,
@@ -63,6 +77,11 @@ impl crate::Service for Service {
 	fn name(&self) -> &str { crate::service::make_name(std::module_path!()) }
 }
 
+/// Streams the transitive auth ancestors of a set of starting events.
+///
+/// The starting events themselves are not included unless encountered as
+/// ancestors. Traversal and reverse-mapping failures are filtered from this
+/// tolerant interface, so the stream can yield a partial chain without error.
 #[implement(Service)]
 pub fn event_ids_iter<'a, I>(
 	&'a self,
@@ -83,6 +102,38 @@ where
 		.try_flatten_stream()
 }
 
+/// Streams an auth chain and reports whether its observed inputs were complete.
+///
+/// The caller initializes `complete` to `true` and checks it after consuming
+/// the stream. Cached chains leave it unchanged. Any polled reverse-mapping or
+/// ancestor-walk failure sets it to `false`, so the stream must be fully
+/// consumed before the flag is inspected.
+#[implement(Service)]
+pub fn event_ids_iter_strict<'a, I>(
+	&'a self,
+	room_id: &'a RoomId,
+	room_version: &'a RoomVersionId,
+	starting_events: I,
+	complete: &'a AtomicBool,
+) -> impl Stream<Item = Result<OwnedEventId>> + Send + 'a
+where
+	I: Iterator<Item = &'a EventId> + Clone + ExactSizeIterator + Send + 'a,
+{
+	self.get_auth_chain_strict(room_id, room_version, starting_events, complete)
+		.map_ok(move |chain| {
+			self.services
+				.short
+				.multi_get_eventid_from_short(chain.into_iter().stream())
+				.inspect(move |result| {
+					if result.is_err() {
+						complete.store(false, Ordering::Relaxed);
+					}
+				})
+				.ready_filter(Result::is_ok)
+		})
+		.try_flatten_stream()
+}
+
 #[implement(Service)]
 #[tracing::instrument(
 	name = "auth_chain",
@@ -93,11 +144,60 @@ where
 		starting_events = %starting_events.clone().count(),
 	)
 )]
+/// Returns sorted short IDs for the transitive auth ancestors of starting events.
+///
+/// Starting events are excluded unless reached again as ancestors, and missing
+/// ancestry can produce a partial successful result. Complete per-bucket
+/// results are cached under roomless keys derived from each bucket's exact set
+/// of starting short IDs; uncached traversal still rejects events from another
+/// room.
 pub async fn get_auth_chain<'a, I>(
 	&'a self,
 	room_id: &RoomId,
 	room_version: &RoomVersionId,
 	starting_events: I,
+) -> Result<Vec<ShortEventId>>
+where
+	I: Iterator<Item = &'a EventId> + Clone + ExactSizeIterator + Send + 'a,
+{
+	let complete = AtomicBool::new(true);
+
+	self.get_auth_chain_inner(room_id, room_version, starting_events, &complete)
+		.await
+}
+
+#[implement(Service)]
+#[tracing::instrument(
+	name = "auth_chain",
+	level = "debug",
+	skip_all,
+	fields(
+		%room_id,
+		starting_events = %starting_events.clone().count(),
+	)
+)]
+async fn get_auth_chain_strict<'a, I>(
+	&'a self,
+	room_id: &RoomId,
+	room_version: &RoomVersionId,
+	starting_events: I,
+	complete: &AtomicBool,
+) -> Result<Vec<ShortEventId>>
+where
+	I: Iterator<Item = &'a EventId> + Clone + ExactSizeIterator + Send + 'a,
+{
+	self.get_auth_chain_inner(room_id, room_version, starting_events, complete)
+		.inspect_err(|_| complete.store(false, Ordering::Relaxed))
+		.await
+}
+
+#[implement(Service)]
+async fn get_auth_chain_inner<'a, I>(
+	&'a self,
+	room_id: &RoomId,
+	room_version: &RoomVersionId,
+	starting_events: I,
+	complete: &AtomicBool,
 ) -> Result<Vec<ShortEventId>>
 where
 	I: Iterator<Item = &'a EventId> + Clone + ExactSizeIterator + Send + 'a,
@@ -137,15 +237,16 @@ where
 				&started,
 				starting_events.iter().copied(),
 				&room_rules,
+				complete,
 			)
-			.boxed()
+			.boxed() // Unpin for flat_map_unordered
 		})
 		.collect::<Vec<_>>()
 		.map(IntoIterator::into_iter)
 		.map(Itertools::sorted_unstable)
 		.map(Itertools::dedup)
 		.map(Iterator::collect)
-		.boxed()
+		.boxed() // erase region
 		.await;
 
 	debug!(
@@ -172,6 +273,7 @@ fn get_chunk_auth_chain<'a, I>(
 	started: &'a Instant,
 	starting_events: I,
 	room_rules: &'a RoomVersionRules,
+	complete: &'a AtomicBool,
 ) -> impl Stream<Item = ShortEventId> + Send + 'a
 where
 	I: Iterator<Item = (ShortEventId, &'a EventId)> + Clone + Send + Sync + 'a,
@@ -181,7 +283,7 @@ where
 		.map_ok(IterStream::try_stream)
 		.or_else(async move |_| {
 			let chain = self
-				.build_chunk_auth_chain(room_id, started, starting_events, room_rules)
+				.build_chunk_auth_chain(room_id, started, starting_events, room_rules, complete)
 				.await;
 
 			Ok(chain.into_iter().try_stream())
@@ -197,6 +299,7 @@ async fn build_chunk_auth_chain<'a, I>(
 	started: &'a Instant,
 	starting_events: I,
 	room_rules: &'a RoomVersionRules,
+	complete: &'a AtomicBool,
 ) -> Vec<ShortEventId>
 where
 	I: Iterator<Item = (ShortEventId, &'a EventId)> + Clone + Send + Sync + 'a,
@@ -216,7 +319,10 @@ where
 
 		match event_complete.load(Ordering::Relaxed) {
 			| true => self.put_cached_auth_chain(once(shortid), auth_chain.as_slice()),
-			| false => chunk_complete.store(false, Ordering::Relaxed),
+			| false => {
+				chunk_complete.store(false, Ordering::Relaxed);
+				complete.store(false, Ordering::Relaxed);
+			},
 		}
 
 		debug!(
@@ -294,22 +400,26 @@ fn get_event_auth_chain_ids<'a>(
 	struct State<Fut> {
 		todo: FuturesUnordered<Fut>,
 		seen: HashSet<OwnedEventId>,
+		implied: Option<OwnedEventId>,
 	}
+
+	// MSC4291 rooms imply the create event rather than naming it in auth_events.
+	let create_event_id = room_rules
+		.authorization
+		.room_create_event_id_as_room_id
+		.and_then(|| room_id.as_event_id().ok())
+		.filter(|create_event_id| create_event_id.ne(&event_id));
 
 	let starting_events = self.get_event_auth_event_ids(room_id, event_id.to_owned());
 
 	let state = State {
 		todo: once(starting_events).collect(),
-		seen: room_rules
-			.authorization
-			.room_create_event_id_as_room_id
-			.then_some(room_id.as_event_id().ok())
-			.into_iter()
-			.flatten()
-			.collect(),
+		seen: create_event_id.iter().cloned().collect(),
+		implied: create_event_id,
 	};
 
 	let eval = |auth_events: AuthEvents, mut state: State<_>| {
+		let implied = state.implied.take();
 		let push = |auth_event: &OwnedEventId| {
 			trace!(todo = state.todo.len(), ?auth_event, "push");
 			state
@@ -324,10 +434,14 @@ fn get_event_auth_chain_ids<'a>(
 				.then_some(auth_event)
 		};
 
-		let out = auth_events
+		let unseen = auth_events
 			.into_iter()
 			.filter_map(seen)
-			.inspect(push)
+			.inspect(push);
+
+		let out = implied
+			.into_iter()
+			.chain(unseen)
 			.collect::<AuthEvents>()
 			.into_iter()
 			.stream();
@@ -403,7 +517,13 @@ where
 		.authchainkey_authchain
 		.qry(key.as_slice())
 		.map_err(|_| err!(Request(NotFound("auth_chain not cached"))))
-		.await?
+		.await?;
+
+	if !chain.len().is_multiple_of(size_of::<u64>()) {
+		return Err!(Request(NotFound("malformed auth_chain cache")));
+	}
+
+	let chain = chain
 		.as_chunks::<{ size_of::<u64>() }>()
 		.0
 		.iter()

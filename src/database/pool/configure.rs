@@ -1,4 +1,7 @@
-use std::{path::PathBuf, sync::Arc};
+use std::{
+	path::{Path, PathBuf},
+	sync::Arc,
+};
 
 use tuwunel_core::{
 	Config, Server, at, debug,
@@ -11,11 +14,15 @@ use tuwunel_core::{
 		stream,
 		stream::{AMPLIFICATION_LIMIT, WIDTH_LIMIT},
 		sys::{
-			compute::{available_parallelism, cores_available, is_core_available},
+			cgroup_max_tasks,
+			compute::{
+				CORE_IDS_FROM_OS, available_parallelism, cores_available, is_core_available,
+			},
 			max_threads,
-			storage::{self, MultiDevice},
+			storage::{self, MultiDevice, md_discover},
 		},
 	},
+	warn,
 };
 
 use super::{QUEUE_LIMIT, WORKER_LIMIT};
@@ -59,19 +66,19 @@ pub(super) fn configure(server: &Arc<Server>) -> (Vec<usize>, Vec<usize>, Vec<us
 		.log_debug_err()
 		.ok();
 
-	let devices = storage::md_discover(&path);
+	let devices = discover_devices(&path);
 	let topology_detected = devices.md.is_empty().is_false();
 	debug!(?topology_detected, ?device_name, ?devices);
 
 	let default_worker_count = topology_detected
 		.is_false()
-		.then_some(config.db_pool_workers)
+		.then_some(config.database.pool.workers)
 		.map(|workers| workers.saturating_mul(num_cores));
 
 	let total_tags = sum_total_tags(&devices, default_worker_count);
 	let topology = compute_topology(&devices, topology_detected, cores_max);
 	let max_workers =
-		compute_max_workers(&devices, default_worker_count, config.db_pool_max_workers);
+		compute_max_workers(&devices, default_worker_count, config.database.pool.max_workers);
 
 	let chan_limit = expected!(max_workers / num_cores)
 		.saturating_sub(8)
@@ -81,11 +88,13 @@ pub(super) fn configure(server: &Arc<Server>) -> (Vec<usize>, Vec<usize>, Vec<us
 	let workers =
 		compute_workers(&devices, config, default_worker_count, topology.len(), chan_limit);
 
+	let workers = constrain_workers(workers, max_workers);
+
 	let queues: Vec<usize> = workers
 		.iter()
 		.map(|count| {
 			count
-				.saturating_mul(config.db_pool_queue_mult)
+				.saturating_mul(config.database.pool.queue_mult)
 				.min(QUEUE_LIMIT.1)
 		})
 		.collect();
@@ -94,7 +103,7 @@ pub(super) fn configure(server: &Arc<Server>) -> (Vec<usize>, Vec<usize>, Vec<us
 	let total_capacity = queues.iter().sum::<usize>();
 	let num_queues = queues.iter().filter(|&&cap| cap > 0).count();
 
-	if config.stream_width_scale > 0.0 {
+	if config.runtime.stream.width_scale > 0.0 {
 		update_stream_width(server, num_queues, total_workers, total_capacity);
 	}
 
@@ -111,16 +120,28 @@ pub(super) fn configure(server: &Arc<Server>) -> (Vec<usize>, Vec<usize>, Vec<us
 		total_capacity,
 	);
 
+	warn_task_budget(total_workers, num_cores);
+
 	assert!(total_workers > 0, "some workers expected");
-	debug_assert!(
-		total_workers <= max_workers || !topology_detected,
-		"spawning too many workers"
-	);
+	// A queue's capacity is positive exactly when its group is populated, so
+	// num_queues is the floor constrain_workers guarantees.
+	debug_assert!(total_workers <= max_workers.max(num_queues), "spawning too many workers");
 
 	assert!(!queues.is_empty(), "some queues expected");
 	assert!(!queues.iter().copied().all(is_equal_to!(0)), "positive queue capacity expected");
 
 	(topology, workers, queues)
+}
+
+/// Discovers the storage queues backing `path` when core IDs can be matched
+/// against their CPU lists.
+///
+/// Nominal core IDs would match the wrong CPUs, so the topology then stays
+/// undetected and the pool takes its defaults.
+fn discover_devices(path: &Path) -> MultiDevice {
+	CORE_IDS_FROM_OS
+		.then(|| md_discover(path))
+		.unwrap_or_default()
 }
 
 /// Sum the total number of possible tags. Without hardware detection this
@@ -231,7 +252,9 @@ fn compute_workers(
 				.count();
 
 			let conf_limit = config
-				.db_pool_workers_limit
+				.database
+				.pool
+				.workers_limit
 				.saturating_mul(shares);
 
 			let hard_limit = devices
@@ -259,6 +282,39 @@ fn compute_workers(
 		.chain(default_workers)
 		.take(topology_len)
 		.collect()
+}
+
+/// Reduce the worker groups until their total satisfies the configured
+/// maximum.
+///
+/// Group counts are levelled down toward an even share of the maximum, with
+/// the remainder spread one apiece over the leading populated groups. Every
+/// populated group retains at least one worker so its queue keeps service,
+/// making the number of populated groups the effective floor.
+fn constrain_workers(mut workers: Vec<usize>, max_workers: usize) -> Vec<usize> {
+	let total: usize = workers.iter().sum();
+
+	if total <= max_workers {
+		return workers;
+	}
+
+	let num_groups = workers.iter().filter(|&&count| count > 0).count();
+
+	let share = expected!(max_workers / num_groups);
+	let extra = expected!(max_workers % num_groups);
+
+	workers
+		.iter_mut()
+		.filter(|count| **count > 0)
+		.enumerate()
+		.for_each(|(rank, count)| {
+			*count = share
+				.saturating_add(usize::from(rank < extra))
+				.max(1)
+				.min(*count);
+		});
+
+	workers
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -299,6 +355,35 @@ fn log_topology(
 	}
 }
 
+/// Warn when the pool's threads and the rest of the process may exceed a
+/// container task limit.
+///
+/// The check is advisory and the pool is not resized: which of the two
+/// numbers is the wrong one is the operator's call. A host whose cgroup sets
+/// no task limit is skipped.
+fn warn_task_budget(total_workers: usize, num_cores: usize) {
+	// Threads outside the pool measured 6 on two cores and 22 on eight, the
+	// tokio workers being num_cores of them.
+	const TASK_RESERVE: usize = 32;
+
+	let Some(max_tasks) = cgroup_max_tasks() else {
+		return;
+	};
+
+	let tasks = total_workers
+		.saturating_add(num_cores)
+		.saturating_add(TASK_RESERVE);
+
+	if tasks > max_tasks {
+		warn!(
+			?total_workers,
+			?max_tasks,
+			"The database pool may exceed this container's task limit; raise the task limit \
+			 (--pids-limit for docker and podman) or lower database.pool.max_workers."
+		);
+	}
+}
+
 #[expect(clippy::as_conversions, clippy::cast_precision_loss)]
 fn update_stream_width(
 	server: &Arc<Server>,
@@ -310,7 +395,13 @@ fn update_stream_width(
 	assert!(total_workers > 0, "Expected some workers.");
 
 	let config = &server.config;
-	let scale: f64 = config.stream_width_scale.min(100.0).into();
+	let scale: f64 = config
+		.runtime
+		.stream
+		.width_scale
+		.min(100.0)
+		.into();
+
 	let max_width = expected!(total_workers / num_queues);
 
 	let old_width = stream::automatic_width();
@@ -329,7 +420,7 @@ fn update_stream_width(
 		.min(max_width)
 		.clamp(WIDTH_LIMIT.0, WIDTH_LIMIT.1);
 
-	let req_amp = new_scale * config.stream_amplification as f64;
+	let req_amp = new_scale * config.runtime.stream.amplification as f64;
 	let req_amp = usize_from_f64(req_amp * scale)
 		.expect("failed to convert f64 to usize")
 		.next_multiple_of(64)
@@ -338,7 +429,7 @@ fn update_stream_width(
 	let (old_width, new_width) = stream::set_width(req_width);
 	let (old_amp, new_amp) = stream::set_amplification(req_amp);
 	debug!(
-		config_scale = ?config.stream_width_scale,
+		config_scale = ?config.runtime.stream.width_scale,
 		?old_width,
 		?new_scale,
 		?new_width,
@@ -346,4 +437,39 @@ fn update_stream_width(
 		?new_amp,
 		"Updated global stream width"
 	);
+}
+
+#[cfg(test)]
+mod tests {
+	use std::env::current_dir;
+
+	use super::{CORE_IDS_FROM_OS, constrain_workers, discover_devices};
+
+	#[test]
+	fn constrain_respects_the_maximum() {
+		let constrained = constrain_workers(vec![8; 24], 64);
+
+		assert_eq!(constrained.iter().sum::<usize>(), 64);
+		assert!(constrained.iter().all(|&count| count > 0));
+	}
+
+	#[test]
+	fn constrain_floors_populated_groups() {
+		assert_eq!(constrain_workers(vec![8, 0, 8, 8], 2), vec![1, 0, 1, 1]);
+	}
+
+	// Nominal IDs matched to queues 0 -> [2,3] and 1 -> [0,1] under a one-CPU quota give no workers.
+	#[test]
+	fn nominal_core_ids_skip_storage_discovery() {
+		let devices = discover_devices(&current_dir().expect("current directory"));
+
+		assert!(CORE_IDS_FROM_OS || devices.md.is_empty());
+	}
+
+	#[test]
+	fn constrain_passes_a_satisfied_total() {
+		let workers = vec![4, 0, 4];
+
+		assert_eq!(constrain_workers(workers.clone(), 8), workers);
+	}
 }

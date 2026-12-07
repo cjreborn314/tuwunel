@@ -1,49 +1,77 @@
+//! Reads events and short IDs from a historical room-state snapshot.
+//!
+//! Strict streams preserve snapshot and reverse-mapping errors, and the listings
+//! of one type's state keys with their IDs yield each failure beside the entries
+//! that resolved. The remaining collection streams are intentionally best effort
+//! and omit unresolved entries.
+
 use std::{ops::Deref, sync::Arc};
 
-use futures::{FutureExt, Stream, StreamExt, TryFutureExt, future::try_join, pin_mut};
+use futures::{
+	FutureExt, Stream, StreamExt, TryFutureExt, TryStreamExt, future::try_join, pin_mut,
+	stream::empty,
+};
 use ruma::{
 	OwnedEventId, UserId,
 	events::{
-		StateEventType, TimelineEventType,
-		room::member::{MembershipState, RoomMemberEventContent},
+		StateEventType,
+		room::{
+			history_visibility::{HistoryVisibility, RoomHistoryVisibilityEventContent},
+			member::{MembershipState, RoomMemberEventContent},
+		},
 	},
 };
 use serde::Deserialize;
 use tuwunel_core::{
-	Result, at, err, implement,
-	matrix::{Event, Pdu, StateKey},
-	pair_of,
+	Error, Result, at, err, implement, pair_of,
 	utils::{
 		result::FlatOk,
-		stream::{BroadbandExt, IterStream, ReadyExt, TryIgnore},
+		stream::{
+			BroadbandExt, IterStream, ReadyExt, TryBroadbandExt, TryIgnore, TryReadyExt, TryTools,
+		},
 	},
 };
+use tuwunel_matrix::{Event, Pdu, StateKey};
 
 use crate::rooms::{
 	short::{ShortEventId, ShortStateHash, ShortStateKey},
 	state_compressor::{CompressedState, compress_state_event, parse_compressed_state_event},
 };
 
-/// The user was a joined member at this state (potentially in the past)
+type Listing = ((Vec<StateKey>, Vec<ShortEventId>), Vec<Error>);
+
+/// Reports whether a user was joined in a selected state snapshot.
+///
+/// Missing or invalid membership state is treated as `leave`, so lookup errors
+/// return `false`.
 #[implement(super::Service)]
 #[inline]
 pub async fn user_was_joined(&self, shortstatehash: ShortStateHash, user_id: &UserId) -> bool {
-	self.user_membership(shortstatehash, user_id)
-		.await == MembershipState::Join
+	matches!(
+		self.user_membership(shortstatehash, user_id)
+			.await,
+		MembershipState::Join
+	)
 }
 
-/// The user was an invited or joined room member at this state (potentially
-/// in the past)
+/// Reports whether a user was invited or joined in a selected state snapshot.
+///
+/// Missing or invalid membership state is treated as `leave`, so lookup errors
+/// return `false`.
 #[implement(super::Service)]
 #[inline]
 pub async fn user_was_invited(&self, shortstatehash: ShortStateHash, user_id: &UserId) -> bool {
-	let s = self
+	let membership = self
 		.user_membership(shortstatehash, user_id)
 		.await;
-	s == MembershipState::Join || s == MembershipState::Invite
+
+	matches!(membership, MembershipState::Join | MembershipState::Invite)
 }
 
-/// Get membership for given user in state
+/// Returns a user's membership in a selected state snapshot.
+///
+/// Missing state, unavailable events, and invalid membership content all fall
+/// back to [`MembershipState::Leave`].
 #[implement(super::Service)]
 pub async fn user_membership(
 	&self,
@@ -58,14 +86,12 @@ pub async fn user_membership(
 /// MSC4115: the user's room membership "just after" the given PDU landed.
 ///
 /// `pdu_shortstatehash` returns state-before-the-event, so a member event
-/// targeting `user_id` overrides that lookup with its own content.
+/// targeting `user_id` overrides that lookup with its own content. Missing or
+/// invalid state falls back to [`MembershipState::Leave`].
 #[implement(super::Service)]
 pub async fn user_membership_at_pdu(&self, user_id: &UserId, pdu: &Pdu) -> MembershipState {
-	if pdu.kind() == &TimelineEventType::RoomMember
-		&& pdu.state_key() == Some(user_id.as_str())
-		&& let Ok(content) = pdu.get_content::<RoomMemberEventContent>()
-	{
-		return content.membership;
+	if let Some(membership) = pdu.membership_for(user_id) {
+		return membership;
 	}
 
 	let Ok(shortstatehash) = self
@@ -81,7 +107,23 @@ pub async fn user_membership_at_pdu(&self, user_id: &UserId, pdu: &Pdu) -> Membe
 		.await
 }
 
-/// Returns a single PDU from `room_id` with key (`event_type`,`state_key`).
+/// Returns the room's history visibility in a selected state snapshot.
+///
+/// Missing, unreadable, or invalid history-visibility state falls back to
+/// [`HistoryVisibility::Shared`], as the spec directs.
+#[implement(super::Service)]
+pub async fn history_visibility(&self, shortstatehash: ShortStateHash) -> HistoryVisibility {
+	self.state_get_content(shortstatehash, &StateEventType::RoomHistoryVisibility, "")
+		.await
+		.map_or(HistoryVisibility::Shared, |c: RoomHistoryVisibilityEventContent| {
+			c.history_visibility
+		})
+}
+
+/// Deserializes one event's content from a selected state snapshot.
+///
+/// The event is selected by `(event_type, state_key)`. State, short-ID,
+/// timeline, and content errors are returned to the caller.
 #[implement(super::Service)]
 pub async fn state_get_content<T>(
 	&self,
@@ -97,6 +139,10 @@ where
 		.and_then(|event| event.get_content())
 }
 
+/// Reports whether a state snapshot contains one state tuple.
+///
+/// Failure to resolve the tuple's short state key or load the snapshot is
+/// treated as absence.
 #[implement(super::Service)]
 pub async fn state_contains(
 	&self,
@@ -117,6 +163,10 @@ pub async fn state_contains(
 		.await
 }
 
+/// Reports whether a state snapshot contains any event of one type.
+///
+/// Snapshot and state-key mapping errors are omitted by the underlying
+/// best-effort stream and can therefore produce `false`.
 #[implement(super::Service)]
 pub async fn state_contains_type(
 	&self,
@@ -129,6 +179,10 @@ pub async fn state_contains_type(
 	state_keys.next().await.is_some()
 }
 
+/// Reports whether a snapshot contains a short state key.
+///
+/// The compressed snapshot is searched across every short event ID for the
+/// key. Failure to load the snapshot is treated as absence.
 #[implement(super::Service)]
 pub async fn state_contains_shortstatekey(
 	&self,
@@ -145,8 +199,10 @@ pub async fn state_contains_shortstatekey(
 		.is_some()
 }
 
-/// Returns a single PDU from `room_id` with key (`event_type`,
-/// `state_key`).
+/// Returns one PDU from a selected state snapshot.
+///
+/// The event is selected by `(event_type, state_key)`. Short-ID and timeline
+/// lookup failures are returned to the caller.
 #[implement(super::Service)]
 pub async fn state_get(
 	&self,
@@ -161,8 +217,9 @@ pub async fn state_get(
 	self.services.timeline.get_pdu(&event_id).await
 }
 
-/// Returns a single EventId from `room_id` with key (`event_type`,
-/// `state_key`).
+/// Returns one event ID from a selected state snapshot.
+///
+/// Both the state tuple's short key and its short event ID must resolve.
 #[implement(super::Service)]
 pub async fn state_get_id(
 	&self,
@@ -180,8 +237,10 @@ pub async fn state_get_id(
 		.await
 }
 
-/// Returns a single EventId from `room_id` with key (`event_type`,
-/// `state_key`).
+/// Returns one short event ID from a selected state snapshot.
+///
+/// The method resolves `(event_type, state_key)` to a short state key and
+/// searches the compressed snapshot. An absent tuple is returned as not found.
 #[implement(super::Service)]
 pub async fn state_get_shortid(
 	&self,
@@ -210,7 +269,10 @@ pub async fn state_get_shortid(
 		.await?
 }
 
-/// Iterates the events for an event_type in the state.
+/// Streams resolvable events of one type from a state snapshot.
+///
+/// Snapshot, short-ID, and timeline lookup failures are skipped, so this is a
+/// best-effort view rather than a completeness guarantee.
 #[implement(super::Service)]
 pub fn state_type_pdus<'a>(
 	&'a self,
@@ -218,6 +280,7 @@ pub fn state_type_pdus<'a>(
 	event_type: &'a StateEventType,
 ) -> impl Stream<Item = impl Event> + Send + 'a {
 	self.state_keys_with_ids(shortstatehash, event_type)
+		.ready_filter_map(Result::ok)
 		.map(at!(1))
 		.broad_filter_map(async |event_id: OwnedEventId| {
 			self.services
@@ -228,53 +291,69 @@ pub fn state_type_pdus<'a>(
 		})
 }
 
-/// Iterates the state_keys for an event_type in the state; current state
-/// event_id included.
+/// Streams state keys and event IDs for one type in a snapshot.
+///
+/// A failure to load the snapshot or to resolve an entry's short IDs is yielded
+/// as an error beside the entries that resolved. The stream buffers the selected
+/// short IDs before resolving event IDs in a batch, and yields the failures
+/// known before that batch first.
 #[implement(super::Service)]
 pub fn state_keys_with_ids<'a>(
 	&'a self,
 	shortstatehash: ShortStateHash,
 	event_type: &'a StateEventType,
-) -> impl Stream<Item = (StateKey, OwnedEventId)> + Send + 'a {
+) -> impl Stream<Item = Result<(StateKey, OwnedEventId)>> + Send + 'a {
 	self.state_keys_with_shortids(shortstatehash, event_type)
-		.unzip()
-		.map(|(state_keys, shorteventids): (Vec<_>, Vec<_>)| {
-			self.services
+		.try_unzip_partial()
+		.map(|((state_keys, shorteventids), errors): Listing| {
+			let entries = self
+				.services
 				.short
 				.multi_get_eventid_from_short(shorteventids.into_iter().stream())
 				.zip(state_keys.into_iter().stream())
-				.ready_filter_map(|(eid, sk)| eid.map(move |eid| (sk, eid)).ok())
+				.map(|(event_id, state_key)| event_id.map(|event_id| (state_key, event_id)));
+
+			errors
+				.into_iter()
+				.map(Err)
+				.stream()
+				.chain(entries)
 		})
 		.flatten_stream()
 }
 
-/// Iterates the state_keys for an event_type in the state; current state
-/// event_id included.
+/// Streams state keys and short event IDs for one type in a snapshot.
+///
+/// A failure to load the snapshot is yielded as an error, as is each entry
+/// whose state key cannot be resolved, since its type is then unknown. The full
+/// compressed snapshot is buffered before filtering by event type.
 #[implement(super::Service)]
 pub fn state_keys_with_shortids<'a>(
 	&'a self,
 	shortstatehash: ShortStateHash,
 	event_type: &'a StateEventType,
-) -> impl Stream<Item = (StateKey, ShortEventId)> + Send + 'a {
+) -> impl Stream<Item = Result<(StateKey, ShortEventId)>> + Send + 'a {
 	self.state_full_shortids(shortstatehash)
-		.ignore_err()
-		.unzip()
-		.map(move |(shortstatekeys, shorteventids): (Vec<_>, Vec<_>)| {
+		.try_unzip()
+		.map_ok(move |(shortstatekeys, shorteventids): (Vec<_>, Vec<_>)| {
 			self.services
 				.short
 				.multi_get_statekey_from_short(shortstatekeys.into_iter().stream())
 				.zip(shorteventids.into_iter().stream())
-				.ready_filter_map(|(res, id)| res.map(|res| (res, id)).ok())
-				.ready_filter_map(move |((event_type_, state_key), event_id)| {
-					event_type_
+				.map(|(key, shorteventid)| key.map(|key| (key, shorteventid)))
+				.ready_try_filter_map(move |((entry_type, state_key), shorteventid)| {
+					Ok(entry_type
 						.eq(event_type)
-						.then_some((state_key, event_id))
+						.then_some((state_key, shorteventid)))
 				})
 		})
-		.flatten_stream()
+		.try_flatten_stream()
 }
 
-/// Iterates the state_keys for an event_type in the state
+/// Streams state keys for one event type in a snapshot.
+///
+/// Snapshot and short-state-key mapping failures are skipped, so the stream is
+/// best effort.
 #[implement(super::Service)]
 pub fn state_keys<'a>(
 	&'a self,
@@ -295,8 +374,10 @@ pub fn state_keys<'a>(
 		})
 }
 
-/// Returns the state events removed between the interval (present in .0 but
-/// not in .1)
+/// Streams state entries removed between two snapshots.
+///
+/// Entries present in the first hash and absent from the second are returned.
+/// Failure to load either snapshot produces an empty stream.
 #[implement(super::Service)]
 #[inline]
 pub fn state_removed(
@@ -306,13 +387,19 @@ pub fn state_removed(
 	self.state_added((shortstatehash.1, shortstatehash.0))
 }
 
-/// Returns the state events added between the interval (present in .1 but
-/// not in .0)
+/// Streams state entries added between two snapshots.
+///
+/// Entries absent from the first hash and present in the second are returned.
+/// Failure to load either snapshot produces an empty stream.
 #[implement(super::Service)]
 pub fn state_added(
 	&self,
 	shortstatehash: pair_of!(ShortStateHash),
 ) -> impl Stream<Item = (ShortStateKey, ShortEventId)> + Send + '_ {
+	if shortstatehash.0 == shortstatehash.1 {
+		return empty().left_stream();
+	}
+
 	let a = self.load_full_state(shortstatehash.0);
 	let b = self.load_full_state(shortstatehash.1);
 	try_join(a, b)
@@ -321,8 +408,13 @@ pub fn state_added(
 		.try_flatten_stream()
 		.ignore_err()
 		.map(parse_compressed_state_event)
+		.right_stream()
 }
 
+/// Streams resolvable keyed events from a state snapshot.
+///
+/// Events without a state key and entries with failed short-ID or timeline
+/// lookups are omitted by the underlying best-effort PDU stream.
 #[implement(super::Service)]
 pub fn state_full(
 	&self,
@@ -334,6 +426,10 @@ pub fn state_full(
 		})
 }
 
+/// Streams every resolvable PDU from a state snapshot.
+///
+/// Snapshot, reverse-mapping, and timeline failures are silently skipped. Use
+/// [`Self::state_full_pdus_strict`] when completeness is required.
 #[implement(super::Service)]
 pub fn state_full_pdus(
 	&self,
@@ -357,8 +453,23 @@ pub fn state_full_pdus(
 		})
 }
 
-/// Builds a StateMap by iterating over all keys that start
-/// with state_hash, this gives the full state for the given state_hash.
+/// Streams every PDU in a state snapshot while preserving errors.
+///
+/// Snapshot and reverse-mapping failures are emitted before any partial ID map.
+/// Timeline lookup failures are yielded for their individual entries.
+#[implement(super::Service)]
+pub fn state_full_pdus_strict(
+	&self,
+	shortstatehash: ShortStateHash,
+) -> impl Stream<Item = Result<impl Event>> + Send + '_ {
+	self.state_full_ids_strict(shortstatehash)
+		.broad_and_then(async |(_, event_id)| self.services.timeline.get_pdu(&event_id).await)
+}
+
+/// Streams short state keys and resolvable event IDs from a snapshot.
+///
+/// Snapshot and reverse-mapping failures are skipped, so this best-effort
+/// stream can be partial. Use [`Self::state_full_ids_strict`] for completeness.
 #[implement(super::Service)]
 pub fn state_full_ids(
 	&self,
@@ -377,6 +488,51 @@ pub fn state_full_ids(
 		.flatten_stream()
 }
 
+/// Streams a complete short-state-key to event-ID map for a snapshot.
+///
+/// Snapshot and reverse-mapping failures are returned without yielding a
+/// partial map.
+#[implement(super::Service)]
+pub fn state_full_ids_strict(
+	&self,
+	shortstatehash: ShortStateHash,
+) -> impl Stream<Item = Result<(ShortStateKey, OwnedEventId)>> + Send + '_ {
+	self.state_full_ids_complete(shortstatehash)
+		.map_ok(Vec::into_iter)
+		.map_ok(IterStream::try_stream)
+		.try_flatten_stream()
+}
+
+/// Loads a complete short-state-key to event-ID map for a snapshot.
+///
+/// Snapshot and reverse-mapping failures are returned instead of a partial
+/// map. Pairs keep the snapshot's order; [`Self::state_full_ids_strict`]
+/// streams the same pairs.
+#[implement(super::Service)]
+pub async fn state_full_ids_complete(
+	&self,
+	shortstatehash: ShortStateHash,
+) -> Result<Vec<(ShortStateKey, OwnedEventId)>> {
+	self.state_full_shortids(shortstatehash)
+		.try_unzip()
+		.and_then(async move |(shortstatekeys, shorteventids): (Vec<_>, Vec<_>)| {
+			self.services
+				.short
+				.multi_get_eventid_from_short(shorteventids.into_iter().stream())
+				.zip(shortstatekeys.into_iter().stream())
+				.map(|(event_id, shortstatekey)| {
+					event_id.map(|event_id| (shortstatekey, event_id))
+				})
+				.try_collect()
+				.await
+		})
+		.await
+}
+
+/// Streams every compressed `(short state key, short event ID)` pair.
+///
+/// A snapshot-load failure is yielded as an error. Once loaded, the immutable
+/// compressed state is copied into the stream without further lookups.
 #[implement(super::Service)]
 pub fn state_full_shortids(
 	&self,

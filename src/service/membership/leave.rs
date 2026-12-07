@@ -1,6 +1,9 @@
 use std::collections::HashSet;
 
-use futures::{FutureExt, StreamExt, TryFutureExt, future::ready, pin_mut};
+use futures::{
+	FutureExt, StreamExt, TryFutureExt,
+	future::{join, ready},
+};
 use ruma::{
 	CanonicalJsonObject, CanonicalJsonValue, OwnedServerName, RoomId, UserId,
 	api::federation,
@@ -13,16 +16,20 @@ use ruma::{
 };
 use tuwunel_core::{
 	Err, Error, Result, async_noinline, debug_info, debug_warn, err, implement,
-	matrix::{PduCount, pdu::check_rules, room_version},
-	pdu::PduBuilder,
 	utils::{self, FutureBoolExt, future::ReadyBoolExt},
 	warn,
+};
+use tuwunel_matrix::{
+	PduCount,
+	pdu::{PduBuilder, check_rules},
+	room_version,
 };
 
 use super::Service;
 use crate::rooms::{state_cache::MembershipUpdate, timeline::RoomMutexGuard};
 
 #[implement(Service)]
+// cross-crate codegen firewall
 #[async_noinline]
 #[tracing::instrument(
     name = "leave",
@@ -48,15 +55,6 @@ pub async fn leave<'a>(
 		third_party_invite: None,
 		blurhash: None,
 	};
-
-	let is_banned = self.services.metadata.is_banned(room_id);
-	let is_disabled = self.services.metadata.is_disabled(room_id);
-	pin_mut!(is_banned, is_disabled);
-	if is_banned.or(is_disabled).await {
-		return self
-			.clear_local_leave(user_id, room_id, leave_content, None)
-			.await;
-	}
 
 	let member_event = self
 		.services
@@ -98,11 +96,16 @@ async fn leave_via_remote(
 	reason: Option<String>,
 	leave_content: RoomMemberEventContent,
 ) -> Result {
-	if let Err(e) = self
-		.remote_leave(user_id, room_id, reason)
-		.boxed()
-		.await
-	{
+	let is_banned = self.services.metadata.is_banned(room_id);
+	let is_disabled = self.services.metadata.is_disabled(room_id);
+
+	if is_banned.or(is_disabled).await {
+		return self
+			.clear_local_leave(user_id, room_id, leave_content, None)
+			.await;
+	}
+
+	if let Err(e) = self.remote_leave(user_id, room_id, reason).await {
 		warn!(%user_id, "Failed to leave room {room_id} remotely: {e}");
 	}
 
@@ -230,18 +233,30 @@ async fn clear_local_leave(
 	leave_content: RoomMemberEventContent,
 	last_state: Option<Vec<Raw<AnyStrippedStateEvent>>>,
 ) -> Result {
+	// Preserve the departure position used for history visibility.
+	if self
+		.services
+		.state_cache
+		.user_membership(user_id, room_id)
+		.map(|membership| membership.as_ref().is_some_and(is_leaveable))
+		.is_false()
+		.await
+	{
+		return Ok(());
+	}
+
 	let count = self.services.globals.next_count();
+
 	self.services
 		.state_cache
 		.update_membership(MembershipUpdate {
-			room_id,
-			user_id,
-			membership_event: leave_content,
-			sender: user_id,
 			last_state,
-			invite_via: None,
-			update_joined_count: true,
-			count: PduCount::Normal(*count),
+			..MembershipUpdate::self_sent(
+				room_id,
+				user_id,
+				leave_content,
+				PduCount::Normal(*count),
+			)
 		})
 		.await
 }
@@ -257,58 +272,61 @@ async fn remote_leave(
 	let mut make_leave_response_and_server =
 		Err!(BadServerResponse("No remote server available to assist in leaving {room_id}."));
 
-	let mut servers: HashSet<OwnedServerName> = self
+	let invite_servers = self
 		.services
 		.state_cache
 		.servers_invite_via(room_id)
-		.chain(self.services.state_cache.room_servers(room_id))
-		.map(ToOwned::to_owned)
-		.collect()
-		.await;
+		.map(ToOwned::to_owned);
 
-	match self
+	let room_servers = self
 		.services
 		.state_cache
-		.invite_state(user_id, room_id)
-		.await
-	{
-		| Ok(invite_state) => {
-			servers.extend(
-				invite_state
-					.iter()
-					.filter_map(|event| event.get_field("sender").ok().flatten())
-					.filter_map(|sender: &str| UserId::parse(sender).ok())
-					.map(|user| user.server_name().to_owned()),
-			);
-		},
-		| _ => {
-			match self
-				.services
+		.room_servers(room_id)
+		.map(ToOwned::to_owned);
+
+	let servers = invite_servers
+		.chain(room_servers)
+		.collect::<HashSet<OwnedServerName>>();
+
+	let invite_state = self
+		.services
+		.state_cache
+		.invite_state(user_id, room_id);
+
+	let (servers, invite_state) = join(servers, invite_state).await;
+
+	let (state, is_knock) = match invite_state {
+		| Ok(state) => (state, false),
+		| _ =>
+			self.services
 				.state_cache
 				.knock_state(user_id, room_id)
-				.await
-			{
-				| Ok(knock_state) => {
-					servers.extend(
-						knock_state
-							.iter()
-							.filter_map(|event| event.get_field("sender").ok().flatten())
-							.filter_map(|sender: &str| UserId::parse(sender).ok())
-							.filter_map(|sender| {
-								(!self.services.globals.user_is_local(&sender))
-									.then(|| sender.server_name().to_owned())
-							}),
-					);
-				},
-				| _ => {},
-			}
-		},
-	}
+				.map(Result::unwrap_or_default)
+				.map(|state| (state, true))
+				.await,
+	};
 
-	servers.insert(user_id.server_name().to_owned());
-	if let Some(room_id_server_name) = room_id.server_name() {
-		servers.insert(room_id_server_name.to_owned());
-	}
+	let extend_servers = |mut servers: HashSet<OwnedServerName>| {
+		servers.extend(
+			state
+				.iter()
+				.filter_map(|event| event.get_field("sender").ok().flatten())
+				.filter_map(|sender: &str| UserId::parse(sender).ok())
+				.filter(|sender| !is_knock || !self.services.globals.user_is_local(sender))
+				.map(|sender| sender.server_name().to_owned()),
+		);
+
+		servers.insert(user_id.server_name().to_owned());
+		if let Some(room_id_server_name) = room_id.server_name() {
+			servers.insert(room_id_server_name.to_owned());
+		}
+
+		servers
+	};
+
+	let servers = extend_servers(servers);
+
+	drop(state);
 
 	debug_info!("servers in remote_leave_room: {servers:?}");
 
@@ -361,14 +379,13 @@ async fn remote_leave(
 			)))
 		})?;
 
-	let mut content = RoomMemberEventContent {
-		reason,
-		..RoomMemberEventContent::new(MembershipState::Leave)
-	};
-
-	self.services
+	let content = self
+		.services
 		.profile
-		.fill_profile_data(user_id, &mut content)
+		.fill_content(user_id, RoomMemberEventContent {
+			reason,
+			..RoomMemberEventContent::new(MembershipState::Leave)
+		})
 		.await;
 
 	event.insert("content".into(), to_canonical_value(content)?);
