@@ -6,11 +6,13 @@
 //! delay curves, deadlines, and saturation.
 
 use std::{
-	sync::Arc,
+	io::{Error as IoError, ErrorKind::Interrupted},
+	sync::{Arc, atomic::Ordering},
 	time::{Duration, UNIX_EPOCH},
 };
 
 use bytes::Bytes;
+use futures::StreamExt;
 use http::StatusCode;
 use reqwest::{Request, Url};
 use ruma::{
@@ -24,11 +26,17 @@ use ruma::{
 	},
 };
 use serde_json::Value;
-use tuwunel_core::{Error, Result, config::Figment, err};
+use tuwunel_core::{
+	Error, Result,
+	config::Figment,
+	err,
+	utils::{stream::ReadyExt, time::now_secs},
+};
 
 use super::peer::{
 	Backoff, Classification, MAX_BACKOFF, ShouldAttempt, attempt_verdict, classify,
-	classify_error, failure_secs, fold_streak, is_content_rejection,
+	classify_error, failure_row, failure_secs, fold_streak, is_content_rejection,
+	retry_until_secs,
 };
 use crate::{
 	resolver::{cache::CachedDest, fed::FedDest},
@@ -357,16 +365,22 @@ async fn disabled_federation_records_no_peer_status() -> Result {
 		return Ok(());
 	};
 
-	assert_refused_without_a_record(&fixture, "remote.example".try_into()?).await;
+	assert_refused_without_a_record(&fixture, "remote.example".try_into()?, forbidden).await;
 
 	Ok(())
 }
 
-async fn assert_refused_without_a_record(fixture: &Fixture, dest: &ServerName) {
+async fn assert_refused_without_a_record(
+	fixture: &Fixture,
+	dest: &ServerName,
+	refusal: fn(&Error) -> bool,
+) {
 	let federation = &fixture.services.federation;
 	let client = &fixture.services.client.federation;
 	let refused = async |entry: &str, result: Result<_>| {
-		assert_eq!(result.expect_err(entry).status_code(), StatusCode::FORBIDDEN, "{entry}");
+		let error = result.expect_err(entry);
+
+		assert!(refusal(&error), "{entry}: {error}");
 		assert!(!federation.peer_has_failures(dest).await, "{entry}");
 	};
 
@@ -381,6 +395,8 @@ async fn assert_refused_without_a_record(fixture: &Fixture, dest: &ServerName) {
 	refused("execute_on_allow_self", result).await;
 }
 
+fn forbidden(error: &Error) -> bool { error.status_code().eq(&StatusCode::FORBIDDEN) }
+
 #[tokio::test]
 async fn forbidden_server_records_no_peer_status() -> Result {
 	let config = Figment::new()
@@ -390,7 +406,121 @@ async fn forbidden_server_records_no_peer_status() -> Result {
 		return Ok(());
 	};
 
-	assert_refused_without_a_record(&fixture, "forbidden.example".try_into()?).await;
+	assert_refused_without_a_record(&fixture, "forbidden.example".try_into()?, forbidden).await;
+
+	Ok(())
+}
+
+#[tokio::test]
+async fn denied_literal_records_no_peer_status() -> Result {
+	let Some(fixture) = fixture(Figment::new()).await? else {
+		return Ok(());
+	};
+
+	let federation = &fixture.services.federation;
+	let denied: OwnedServerName = "10.0.0.1:8448".try_into()?;
+
+	assert_refused_without_a_record(&fixture, &denied, denied_address).await;
+	assert!(federation.denies_route(&denied).await);
+
+	Ok(())
+}
+
+fn denied_address(error: &Error) -> bool {
+	error
+		.to_string()
+		.contains("Not allowed to send requests to this IP")
+}
+
+#[tokio::test]
+async fn denied_cached_route_records_no_peer_status() -> Result {
+	let Some(fixture) = fixture(Figment::new()).await? else {
+		return Ok(());
+	};
+
+	let federation = &fixture.services.federation;
+	let logical: OwnedServerName = "logical.example".try_into()?;
+	let route = |socket: &str| CachedDest {
+		dest: FedDest::Literal(socket.parse().expect("test socket parses")),
+		host: logical.as_str().into(),
+		expire: CachedDest::default_expire(),
+		srv: false,
+	};
+
+	assert!(!federation.denies_route(&logical).await, "nothing is cached yet");
+
+	let cache = &fixture.services.resolver.cache;
+
+	cache.set_destination(&logical, &route("10.0.0.1:8448"));
+	assert_refused_without_a_record(&fixture, &logical, denied_address).await;
+	assert!(federation.denies_route(&logical).await);
+
+	cache.set_destination(&logical, &route("8.8.8.8:8448"));
+	assert!(!federation.denies_route(&logical).await);
+
+	let shorthand = CachedDest {
+		dest: FedDest::Named("127.1".into(), FedDest::default_port()),
+		..route("8.8.8.8:8448")
+	};
+
+	cache.set_destination(&logical, &shorthand);
+	assert_refused_without_a_record(&fixture, &logical, denied_address).await;
+	assert!(federation.denies_route(&logical).await, "a numeric host is an address");
+
+	Ok(())
+}
+
+#[tokio::test]
+async fn self_destination_records_no_peer_status() -> Result {
+	let Some(fixture) = fixture(Figment::new()).await? else {
+		return Ok(());
+	};
+
+	let federation = &fixture.services.federation;
+	let own = fixture.services.globals.server_name();
+	let refusal = "Won't send federation request to ourselves";
+	let refused = federation
+		.execute(own, VersionRequest {})
+		.await
+		.expect_err("federation loopback is off");
+
+	assert!(refused.to_string().contains(refusal), "{refused}");
+	assert!(!federation.peer_has_failures(own).await);
+
+	Ok(())
+}
+
+#[tokio::test]
+async fn shutdown_records_no_peer_status() -> Result {
+	let Some(fixture) = fixture(Figment::new()).await? else {
+		return Ok(());
+	};
+
+	let federation = &fixture.services.federation;
+	let stopping = &fixture.services.server.stopping;
+	let interrupted = Error::from(IoError::from(Interrupted));
+	let failed = err!("transport failed");
+	let remote: OwnedServerName = "remote.example".try_into()?;
+
+	federation.record_error(&remote, &interrupted);
+	assert!(!federation.peer_has_failures(&remote).await, "an interrupted request");
+
+	stopping.store(true, Ordering::Relaxed);
+	federation.record_error(&remote, &failed);
+
+	let resolved = federation
+		.execute(&remote, VersionRequest {})
+		.await;
+
+	stopping.store(false, Ordering::Relaxed);
+
+	let error = resolved.expect_err("resolution stops at shutdown");
+
+	assert!(error.is_interrupted(), "{error}");
+	assert!(!federation.peer_has_failures(&remote).await, "a failure while stopping");
+
+	federation.record_error(&remote, &failed);
+	assert!(federation.peer_has_failures(&remote).await, "a failure while running");
 
 	Ok(())
 }
@@ -585,6 +715,7 @@ fn transient_verdict(anchor_secs: u64, streak: u32, now: u64) -> ShouldAttempt {
 		now,
 		window_secs: 180,
 		grace_secs: 15,
+		retry_until: None,
 	})
 }
 
@@ -636,6 +767,7 @@ fn permanent_ignores_streak_and_caps_at_max() {
 			now,
 			window_secs: 180,
 			grace_secs: 15,
+			retry_until: None,
 		})
 	};
 
@@ -658,6 +790,7 @@ fn disabled_grace_uses_the_curve_from_the_first_failure() {
 		now: 1000,
 		window_secs: 180,
 		grace_secs: 0,
+		retry_until: None,
 	});
 
 	// streak 1 with grace disabled uses window * 1 = 180s, not the grace tier.
@@ -674,6 +807,7 @@ fn delay_secs_selects_the_tier() {
 			now: 0,
 			window_secs: 180,
 			grace_secs,
+			retry_until: None,
 		}
 		.delay_secs()
 	};
@@ -711,4 +845,165 @@ fn fold_streak_tracks_anchor_and_oldest() {
 	assert_eq!(second.oldest_bucket, 10);
 	assert_eq!(second.latest_bucket, 12);
 	assert!(matches!(second.class, Classification::Permanent));
+}
+
+#[test]
+fn a_retry_deadline_outlasts_a_shorter_curve() {
+	let backoff = |retry_until| Backoff {
+		class: Classification::Transient,
+		anchor_secs: 1000,
+		streak: 1,
+		now: 1500,
+		window_secs: 180,
+		grace_secs: 15,
+		retry_until,
+	};
+
+	// The grace alone releases at 1015; the peer asked for 2000.
+	assert_eq!(attempt_verdict(&backoff(Some(2000))), no_before(2000));
+	assert!(matches!(attempt_verdict(&backoff(Some(1005))), ShouldAttempt::Yes));
+	assert_eq!(backoff(Some(1005)).earliest_secs(), 1015);
+}
+
+#[test]
+fn a_retry_deadline_rides_a_row_of_its_own() {
+	let secs: u64 = 1_700_000_000;
+	let deadline = failure_row(Classification::Transient, secs, Some(secs + 600));
+	let failure = failure_row(Classification::Permanent, secs + 5, None);
+
+	// Readers of the nine-byte row take its first nine bytes and ignore the tail.
+	assert_eq!(deadline.len(), 17);
+	assert!(matches!(classify(&deadline), Classification::Transient));
+	assert_eq!(failure_secs(&deadline), Some(secs));
+	assert_eq!(retry_until_secs(&deadline), Some(secs + 600));
+	assert_eq!(failure.len(), 9);
+	assert_eq!(retry_until_secs(&failure), None);
+
+	// Keyed past its deadline, a deadline row adds its deadline and nothing else.
+	let failed = fold_streak(180, None, 10, &failure);
+	let bounded = fold_streak(180, Some(failed), 20, &deadline);
+
+	assert_eq!(bounded.retry_until, Some(secs + 600));
+	assert_eq!((bounded.oldest_bucket, bounded.latest_bucket), (10, 10));
+	assert_eq!(bounded.anchor_secs, secs + 5);
+	assert!(matches!(bounded.class, Classification::Permanent));
+
+	// Folded first, it neither starts the failure streak nor anchors it.
+	let alone = fold_streak(180, None, 5, &deadline);
+	let after = fold_streak(180, Some(alone), 10, &failure);
+
+	assert_eq!((alone.oldest_bucket, alone.anchor_secs), (secs / 180, secs));
+	assert_eq!((after.oldest_bucket, after.latest_bucket), (10, 10));
+	assert_eq!(after.retry_until, Some(secs + 600));
+}
+
+#[tokio::test]
+async fn a_named_retry_deadline_holds_back_the_peer() -> Result {
+	let Some(fixture) = fixture(Figment::new()).await? else {
+		return Ok(());
+	};
+
+	let federation = &fixture.services.federation;
+	let limited: OwnedServerName = "limited.example".try_into()?;
+	let greedy: OwnedServerName = "greedy.example".try_into()?;
+	let max = MAX_BACKOFF.as_secs();
+	let now = now_secs();
+
+	federation.record_retry_after(&limited, now + 3_600);
+	federation.record_retry_after(&greedy, u64::MAX);
+
+	let earliest = async |server: &ServerName| {
+		let backoff = federation
+			.peer_backoff(server)
+			.await
+			.expect("a failure row is recorded");
+
+		backoff.anchor_secs + backoff.delay_secs
+	};
+
+	assert!(matches!(federation.should_attempt(&limited).await, ShouldAttempt::No { .. }));
+	assert_eq!(earliest(&limited).await, now + 3_600);
+
+	// A later failure in the current bucket leaves the deadline standing.
+	federation.record_failure(&limited, Classification::Transient);
+
+	let failures = federation
+		.peer_snapshot()
+		.ready_filter(|&(server, ..)| server == limited)
+		.count()
+		.await;
+
+	assert_eq!(earliest(&limited).await, now + 3_600);
+	assert_eq!(failures, 1, "the deadline is not listed as a failure");
+
+	let clamped = earliest(&greedy).await;
+
+	assert!((now + max..=now_secs() + max).contains(&clamped), "{clamped}");
+
+	Ok(())
+}
+
+#[tokio::test]
+async fn reachability_leaves_a_running_retry_deadline() -> Result {
+	let Some(fixture) = fixture(Figment::new()).await? else {
+		return Ok(());
+	};
+
+	let federation = &fixture.services.federation;
+	let limited: OwnedServerName = "limited.example".try_into()?;
+	let lapsed: OwnedServerName = "lapsed.example".try_into()?;
+	let held = async |server: &ServerName| {
+		matches!(federation.should_attempt(server).await, ShouldAttempt::No { .. })
+	};
+
+	federation.record_retry_after(&limited, now_secs() + 3_600);
+	federation.record_failure(&limited, Classification::Transient);
+
+	assert!(federation.note_peer_alive(&limited).await, "inbound activity kept the failure");
+	assert!(held(&limited).await, "inbound activity cleared the running deadline");
+	assert!(!federation.note_peer_alive(&limited).await, "a failure row survived");
+
+	federation.record_success(&limited).await;
+
+	assert!(held(&limited).await, "an outbound success cleared the running deadline");
+
+	// The deadline is clamped to now, so it has passed when the success lands.
+	federation.record_retry_after(&lapsed, 0);
+	federation.record_success(&lapsed).await;
+
+	assert!(!federation.peer_has_failures(&lapsed).await, "a passed deadline survived");
+	assert!(federation.reset_peer(&limited).await, "an operator reset found no row");
+	assert!(!held(&limited).await, "an operator reset kept the running deadline");
+
+	Ok(())
+}
+
+#[tokio::test]
+async fn the_allow_self_entry_point_can_ask_this_server() -> Result {
+	let config = Figment::new()
+		.merge(("server_name", "127.0.0.1:2"))
+		.merge(("network.http.ip_range_denylist", Vec::<String>::new()));
+
+	let Some(fixture) = fixture(config).await? else {
+		return Ok(());
+	};
+
+	let federation = &fixture.services.federation;
+	let own = fixture.services.globals.server_name();
+	let refusal = "Won't send federation request to ourselves";
+
+	let refused = federation
+		.execute(own, VersionRequest {})
+		.await
+		.expect_err("federation loopback is off");
+
+	let attempted = federation
+		.execute_allow_self(own, VersionRequest {})
+		.await
+		.expect_err("nothing listens on port 2");
+
+	assert!(refused.to_string().contains(refusal), "{refused}");
+	assert!(!attempted.to_string().contains(refusal), "{attempted}");
+
+	Ok(())
 }

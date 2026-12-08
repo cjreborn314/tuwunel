@@ -6,7 +6,7 @@ use std::{
 };
 
 use ruma::{
-	MilliSecondsSinceUnixEpoch, OwnedEventId, OwnedUserId, UserId,
+	CanonicalJsonObject, MilliSecondsSinceUnixEpoch, OwnedEventId, OwnedUserId, UserId,
 	events::{AnySyncMessageLikeEvent, room::member::MembershipState},
 	serde::Raw,
 };
@@ -16,9 +16,9 @@ use serde::{
 	ser::SerializeMap,
 };
 use serde_json::value::{RawValue as RawJsonValue, Value as JsonValue, to_raw_value};
-use tuwunel_core::{Result, err, implement, result::LogErr, utils::BoolExt, warn};
+use tuwunel_core::{Error, Result, err, implement, result::LogErr, utils::BoolExt, warn};
 
-use super::{Pdu, Unsigned};
+use super::{Pdu, Unsigned, with_unsigned};
 
 /// The unstable MSC4140 key naming the delayed event an event was sent from.
 ///
@@ -29,7 +29,8 @@ pub const DELAY_ID: &str = "org.matrix.msc4140.delay_id";
 /// Unsigned keys served to the event's own sender and to nobody else.
 ///
 /// Every serving path strips these unless the requester sent the event, and
-/// federation strips them always. A redaction keeps them for the sender.
+/// federation sends no unsigned data at all. A redaction keeps them for the
+/// sender.
 pub const PRIVATE: [&str; 2] = ["transaction_id", DELAY_ID];
 
 type BorrowedObject<'a> = BTreeMap<Cow<'a, str>, &'a RawJsonValue>;
@@ -83,6 +84,31 @@ struct ReferenceEvent<'a> {
 struct Identity {
 	event_id: OwnedEventId,
 	sender: OwnedUserId,
+}
+
+/// Returns the event and its JSON form carrying the unsigned data it was built
+/// with.
+///
+/// The receive path drops an event's unsigned data. For an event this server
+/// built, that data can hold fields served only to its sender, such as the
+/// MSC4140 delay ID. The event takes `unsigned` whole, while the JSON's unsigned
+/// object is extended with its entries, which replace any key both hold.
+/// Without `unsigned` both come back as they were; it fails when `unsigned` is
+/// not a canonical JSON object.
+#[implement(Pdu)]
+pub fn with_built_unsigned(
+	self,
+	pdu_json: CanonicalJsonObject,
+	unsigned: Option<Unsigned>,
+) -> Result<(Self, CanonicalJsonObject)> {
+	let Some(unsigned) = unsigned else {
+		return Ok((self, pdu_json));
+	};
+
+	let pdu_json = with_unsigned(pdu_json, unsigned.deserialize()?);
+	let pdu = Self { unsigned: Some(unsigned), ..self };
+
+	Ok((pdu, pdu_json))
 }
 
 /// Returns the event without its private fields unless served to its sender.
@@ -143,11 +169,7 @@ pub fn remove_private(&mut self) {
 	}
 
 	self.unsigned = without_private(raw)
-		.inspect_err(|error| {
-			// Only a corrupt or old remote row has this shape; repair it with `query raw put`.
-			// Stock release builds strip `debug_warn!`, and nothing else would show it.
-			warn!(event_id = %self.event_id, %error, "Omitting unreadable unsigned data.");
-		})
+		.inspect_err(|error| self.warn_unreadable(error))
 		.ok();
 }
 
@@ -157,6 +179,77 @@ fn without_private(raw: &str) -> Result<Unsigned> {
 	unsigned.retain(|key, _| !PRIVATE.contains(key));
 
 	raw_as(&unsigned)
+}
+
+/// Readies the event for a path that serves it without folding aggregations.
+///
+/// Removes the private fields unless the requester sent the event, and the
+/// stored aggregations always, since such a path folds none for the requester.
+/// Unlike [`Pdu::served_to`], it adds no age.
+#[implement(Pdu)]
+#[must_use]
+pub fn served_unfolded_to(self, user_id: Option<&UserId>) -> Self {
+	self.without_private_unless_sender(user_id)
+		.without_aggregations()
+}
+
+/// Returns the event without the aggregations stored in its unsigned data.
+///
+/// The by-value form of [`Pdu::remove_aggregations`], for chains that own the
+/// event.
+#[implement(Pdu)]
+#[must_use]
+pub fn without_aggregations(mut self) -> Self {
+	self.remove_aggregations();
+
+	self
+}
+
+/// Removes the aggregations stored in unsigned event metadata.
+///
+/// Paths that serve an event without folding its aggregations for the
+/// requester call this, since a stored thread bundle copies another user's
+/// newest reply. All of `m.relations` goes, and an emptied object with it;
+/// other fields are kept. Unsigned data that may hold the key but cannot be
+/// read is logged and dropped whole, so the event is still served.
+#[implement(Pdu)]
+pub fn remove_aggregations(&mut self) {
+	let Some(unsigned) = &self.unsigned else {
+		return;
+	};
+
+	let raw = unsigned.json().get();
+
+	// An escaped key spelling needs a backslash, so it cannot pass this guard.
+	if !raw.contains("m.relations") && !raw.contains('\\') {
+		return;
+	}
+
+	self.unsigned = without_relations(unsigned)
+		.inspect_err(|error| self.warn_unreadable(error))
+		.ok()
+		.flatten();
+}
+
+fn without_relations(unsigned: &Unsigned) -> Result<Option<Unsigned>> {
+	let object = raw_object(unsigned.json(), "unsigned")?;
+
+	match object.len() {
+		| _ if !object.contains_key("m.relations") => Ok(Some(unsigned.clone())),
+		| 1 => Ok(None),
+		| _ => raw_as(&RawObjectRemove::new(&object, "m.relations")).map(Some),
+	}
+}
+
+/// Logs unsigned data dropped because it cannot be read.
+///
+/// Only a corrupt row, or one an earlier build stored (a remote event, or this
+/// server's own join or knock built from a resident's template), has this
+/// shape; repair it with `query raw put`. Stock release builds strip
+/// `debug_warn!`, and nothing else would show it.
+#[implement(Pdu)]
+fn warn_unreadable(&self, error: &Error) {
+	warn!(event_id = %self.event_id, %error, "Omitting unreadable unsigned data.");
 }
 
 /// State-section serving strips the stored `prev_content`/`prev_sender`
@@ -541,8 +634,29 @@ fn without(&self, relation_type: &str) -> Result<Option<Unsigned>> {
 	}
 }
 
-/// MSC3856: overwrite `unsigned.m.relations.m.thread.count` with a
-/// per-requester value excluding ignored senders' replies. No-op when the
+/// The stored reply count of `unsigned.m.relations.m.thread`.
+///
+/// It counts every reply, so a requester's view subtracts the replies it hides.
+/// `None` when the event carries no thread bundle or the bundle no count.
+#[implement(Pdu)]
+pub fn thread_count(&self) -> Result<Option<usize>> {
+	self.unsigned
+		.as_ref()
+		.map(Unsigned::json)
+		.map(thread_bundle)
+		.transpose()?
+		.flatten()
+		.map(|thread| raw_field(thread, "count", "thread bundle"))
+		.transpose()?
+		.flatten()
+		.map(|count| serde_json::from_str(count.get()))
+		.transpose()
+		.map_err(|error| err!(Database("Invalid thread count in PDU event: {error}")))
+}
+
+/// MSC3856: overwrite `unsigned.m.relations.m.thread.count` for one requester.
+///
+/// The value leaves out the replies that requester may not see. No-op when the
 /// event carries no thread bundle.
 #[implement(Pdu)]
 pub fn set_thread_count(&mut self, count: usize) -> Result {

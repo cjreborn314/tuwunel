@@ -15,7 +15,7 @@ use reqwest::header::{
 	SET_COOKIE,
 };
 use ruma::{
-	Mxc, OwnedMxcUri, OwnedUserId, ServerName, UserId,
+	Mxc, OwnedMxcUri, OwnedUserId, UserId,
 	api::{
 		client::{
 			session::{
@@ -42,7 +42,7 @@ use tuwunel_core::{
 		content_disposition::make_content_disposition,
 		deadline_has_passed, deserialize_lenient_bool,
 		hash::sha256,
-		html::escape as html_escape,
+		html::escape_template_value,
 		result::{FlatOk, LogErr},
 		stream::ReadyExt,
 		string::EMPTY,
@@ -712,16 +712,11 @@ fn confirm_login_redirect(
 	cookie: &str,
 	provider_id: &str,
 ) -> Result<Response> {
-	let escape = |value: &str| {
-		html_escape(value)
-			.replace('{', "&#123;")
-			.replace('}', "&#125;")
-	};
-
-	let user = escape(user_id.as_str());
-	let target = escape(&display_login_target(redirect_url.clone()));
+	let user = escape_template_value(user_id.as_str());
+	let login_target = display_login_target(redirect_url.clone());
+	let target = escape_template_value(&login_target);
 	let location = finalize_login_redirect(services, redirect_url, user_id, Some(provider_id));
-	let location = html_escape(&location);
+	let location = escape_template_value(&location);
 	let html = CONFIRM_HTML
 		.replace("{user}", &user)
 		.replace("{target}", &target)
@@ -1021,20 +1016,12 @@ async fn try_user_id(
 	username: &str,
 	unique_id: bool,
 ) -> Option<OwnedUserId> {
-	let server_name = services.globals.server_name();
-	let user_id = parse_user_id(server_name, username)
-		.inspect_err(|e| warn!(?username, "Username invalid: {e}"))
+	let user_id = services
+		.oauth
+		.candidate_user_id(username)
+		.await
+		.inspect_err(|e| debug_warn!(?username, error = %e, "Unavailable username."))
 		.ok()?;
-
-	if services
-		.config
-		.registration
-		.forbidden_usernames
-		.is_match(username)
-	{
-		warn!(?username, "Username forbidden.");
-		return None;
-	}
 
 	if services.users.exists(&user_id).await {
 		if provider.trusted {
@@ -1105,20 +1092,6 @@ async fn try_user_id(
 	}
 
 	Some(user_id)
-}
-
-fn parse_user_id(server_name: &ServerName, username: &str) -> Result<OwnedUserId> {
-	match UserId::parse_with_server_name(username, server_name) {
-		| Err(e) => {
-			Err!(Request(InvalidUsername(debug_error!("Username {username} is not valid: {e}"))))
-		},
-		| Ok(user_id) => match user_id.validate_strict() {
-			| Ok(()) => Ok(user_id),
-			| Err(e) => Err!(Request(InvalidUsername(debug_error!(
-				"Username {username} contains disallowed characters or spaces: {e}"
-			)))),
-		},
-	}
 }
 
 #[cfg(test)]
@@ -1202,14 +1175,12 @@ mod tests {
 
 	#[test]
 	fn grant_session_cookie_path_uses_the_callback_path() {
-		let callback = Url::parse(
-			"https://matrix.example/_matrix/client/unstable/login/sso/callback/tuwunel_abc",
-		)
-		.expect("valid URL");
+		let callback = Url::parse("https://matrix.example/_tuwunel/sso/callback/tuwunel_abc")
+			.expect("valid URL");
 
 		assert_eq!(
 			grant_session_cookie_path(Some(&callback)),
-			"/_matrix/client/unstable/login/sso/callback/tuwunel_abc"
+			"/_tuwunel/sso/callback/tuwunel_abc"
 		);
 		assert_eq!(grant_session_cookie_path(None), "/");
 	}
@@ -1234,7 +1205,7 @@ mod tests {
 		assert!(
 			removal
 				.to_string()
-				.contains("Path=/_matrix/client/unstable/login/sso/callback/tuwunel_abc"),
+				.contains("Path=/_tuwunel/sso/callback/tuwunel_abc"),
 			"unexpected removal cookie: {removal}"
 		);
 	}
@@ -1243,7 +1214,7 @@ mod tests {
 		serde_json::from_value(json!({
 			"brand": "authentik",
 			"client_id": "tuwunel_abc",
-			"callback_url": "https://matrix.example/_matrix/client/unstable/login/sso/callback/tuwunel_abc",
+			"callback_url": "https://matrix.example/_tuwunel/sso/callback/tuwunel_abc",
 		}))
 		.expect("valid provider")
 	}

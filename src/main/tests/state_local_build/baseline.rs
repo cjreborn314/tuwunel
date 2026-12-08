@@ -11,7 +11,14 @@ use tuwunel_service::{
 };
 
 use super::{
+	backfill::{
+		backfill_edges_rise_past_stored_history, backfill_follows_the_policy_verdict,
+		backfill_ingests_newest_first, backfill_seeds_keep_the_first_frontier,
+		soft_failed_served_when_referenced, soft_failed_stays_out_of_backfill,
+		withheld_frontier_seeds_backfill,
+	},
 	derived::sibling_state_prevs_both_resolve,
+	foreign_room::ancestors_fall_back,
 	helpers::{
 		ExpectedPass, ExpectedWalkOutcome, assert_one_settled_walk, assert_prev_walk,
 		assert_recorded, counter_delta, create_room, create_room_version, held_fork,
@@ -20,7 +27,7 @@ use super::{
 	positional::{missing_create_falls_through_to_fetch, positional_rejection_stays_uncommitted},
 	prev_walk::prev_walk_ends,
 	redelivery::gapped_redelivery_backs_off,
-	soft_fail::soft_failed_event_keeps_state_row,
+	soft_fail::{soft_failed_event_keeps_state_row, soft_failed_state_reaches_sync},
 };
 
 pub(super) async fn enabled_baseline(
@@ -76,6 +83,73 @@ pub(super) async fn enabled_baseline(
 		.await
 		.map_err(step(label))?;
 
+	soft_failed_state_reaches_sync(services, base, token, user_id)
+		.await
+		.map_err(step("soft-failed state reaches sync"))?;
+
+	let label = "soft-failed backfill";
+	let backfill_room = create_room(services, base, token)
+		.await
+		.map_err(step(label))?;
+
+	soft_failed_served_when_referenced(services, base, token, user_id, &backfill_room)
+		.await
+		.map_err(step(label))?;
+
+	let label = "soft-failed event offered by backfill";
+	let withheld_room = create_room(services, base, token)
+		.await
+		.map_err(step(label))?;
+
+	soft_failed_stays_out_of_backfill(services, user_id, &withheld_room)
+		.await
+		.map_err(step(label))?;
+
+	let label = "policy verdict on backfill";
+	let verdict_room = create_room(services, base, token)
+		.await
+		.map_err(step(label))?;
+
+	backfill_follows_the_policy_verdict(services, user_id, &verdict_room)
+		.await
+		.map_err(step(label))?;
+
+	let label = "backfill ingestion order";
+	let order_room = create_room(services, base, token)
+		.await
+		.map_err(step(label))?;
+
+	backfill_ingests_newest_first(services, user_id, &order_room)
+		.await
+		.map_err(step(label))?;
+
+	let label = "withheld backfill frontier";
+	let seed_room = create_room(services, base, token)
+		.await
+		.map_err(step(label))?;
+
+	withheld_frontier_seeds_backfill(services, user_id, &seed_room)
+		.await
+		.map_err(step(label))?;
+
+	let label = "backfill edges";
+	let edge_room = create_room(services, base, token)
+		.await
+		.map_err(step(label))?;
+
+	backfill_edges_rise_past_stored_history(services, user_id, &edge_room)
+		.await
+		.map_err(step(label))?;
+
+	let label = "backfill seeds";
+	let seeds_room = create_room(services, base, token)
+		.await
+		.map_err(step(label))?;
+
+	backfill_seeds_keep_the_first_frontier(services, user_id, &seeds_room)
+		.await
+		.map_err(step(label))?;
+
 	let label = "gapped redelivery backoff";
 	let redelivery_room = create_room(services, base, token)
 		.await
@@ -93,6 +167,10 @@ pub(super) async fn enabled_baseline(
 	sibling_state_prevs_both_resolve(services, user_id, &sibling_room)
 		.await
 		.map_err(step(label))?;
+
+	ancestors_fall_back(services, base, token, user_id)
+		.await
+		.map_err(step("foreign ancestors"))?;
 
 	prev_walk_ends(services, base, token, user_id)
 		.await

@@ -44,7 +44,7 @@ clients:
     client_auth_method: client_secret_post
     client_secret: <oauth_client_secret>
     redirect_uris:
-      - https://matrix.example.com/_matrix/client/unstable/login/sso/callback/01J44Q10GR4AMTFZEEF936DTCM
+      - https://matrix.example.com/_tuwunel/sso/callback/01J44Q10GR4AMTFZEEF936DTCM
 ```
 
 MAS requires a statically configured `client_id` to be a ULID, which is 26
@@ -59,13 +59,17 @@ for the complete client schema.
 
 ### Configure Tuwunel
 
+Add the following provider entry to your Tuwunel configuration file. If you
+use a reverse proxy, configure it to forward `/_tuwunel/` to Tuwunel so the
+browser can return from MAS after login.
+
 ```toml
 [[global.identity_provider]]
 brand = "MAS"
 client_id = "01J44Q10GR4AMTFZEEF936DTCM"
 client_secret = "<oauth_client_secret>"
 issuer_url = "https://auth.example.com"
-callback_url = "https://matrix.example.com/_matrix/client/unstable/login/sso/callback/01J44Q10GR4AMTFZEEF936DTCM"
+callback_url = "https://matrix.example.com/_tuwunel/sso/callback/01J44Q10GR4AMTFZEEF936DTCM"
 scope = ["openid"]
 ```
 
@@ -176,20 +180,27 @@ administration routes it serves.
 
 ## Match MAS-provisioned users
 
-Ensure the MAS worker finishes provisioning each account before that user's
-first SSO login. Configure the same self-hosted MAS identity provider as trusted
-so its `username` claim can match the existing account:
+Wait for the MAS worker to provision each user's account before their first
+single sign-on (SSO) login.
+
+> [!WARNING]
+> Enable trusted mode only if you self-host and fully control the MAS instance
+> at `issuer_url` and it provisions accounts on this server. A trusted provider
+> can grant access to an existing Matrix account by returning its localpart
+> (the username portion of its Matrix user ID). Tuwunel skips names that
+> `registration.forbidden_usernames` blocks or that an
+> [application service](../../appservices.md) reserves.
+
+In the MAS `[[global.identity_provider]]` entry in `tuwunel.toml`, set
+`trusted` and tell Tuwunel to match accounts by the `username` MAS returns.
 
 ```toml
 trusted = true
 userid_claims = ["username"]
 ```
 
-Only enable trusted mode when `issuer_url` names the same MAS instance that
-provisions this server and you operate and fully control it. A trusted provider
-can authenticate as any existing Matrix account whose localpart matches a
-returned username. The `brand` value selects MAS-specific defaults; it does not
-establish trust or link the provider to `mas_secret`.
+The `brand` value selects MAS-specific defaults. It does not establish trust
+or link the provider to `mas_secret`.
 
 Do not include `"sub"` in `userid_claims` for this topology. Tuwunel gives it
 precedence over `username`, while MAS provisions accounts by localpart. Leaving
@@ -205,8 +216,9 @@ registration = false
 This makes an SSO login fail instead of creating an account when provisioning
 has not completed. It only controls registration through this identity
 provider. Keep the global `allow_registration` setting disabled as well if every
-account creation path must go through MAS. If the provider cannot be trusted,
-use an
+account creation path must go through MAS.
+
+If the provider cannot be trusted, use an
 [admin-approved association](../providers.md#admin-approved-association-for-untrusted-providers)
 for each existing user instead.
 
@@ -219,7 +231,7 @@ TUWUNEL_IDENTITY_PROVIDER__0__BRAND="mas"
 TUWUNEL_IDENTITY_PROVIDER__0__CLIENT_ID="01J44Q10GR4AMTFZEEF936DTCM"
 TUWUNEL_IDENTITY_PROVIDER__0__CLIENT_SECRET="<oauth_client_secret>"
 TUWUNEL_IDENTITY_PROVIDER__0__ISSUER_URL="https://auth.example.com"
-TUWUNEL_IDENTITY_PROVIDER__0__CALLBACK_URL="https://matrix.example.com/_matrix/client/unstable/login/sso/callback/01J44Q10GR4AMTFZEEF936DTCM"
+TUWUNEL_IDENTITY_PROVIDER__0__CALLBACK_URL="https://matrix.example.com/_tuwunel/sso/callback/01J44Q10GR4AMTFZEEF936DTCM"
 TUWUNEL_IDENTITY_PROVIDER__0__SCOPE='["openid"]'
 TUWUNEL_MAS_SECRET="<provisioning_secret>"
 TUWUNEL_IDENTITY_PROVIDER__0__TRUSTED="true"

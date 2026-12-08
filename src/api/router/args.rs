@@ -8,15 +8,22 @@ use ruma::{
 	CanonicalJsonObject, CanonicalJsonValue, DeviceId, OwnedDeviceId, OwnedServerName,
 	OwnedUserId, ServerName, UserId,
 	api::{
-		IncomingRequest,
-		client::media::{
-			create_content::v3::Request as UploadRequest,
-			create_content_async::v3::Request as AsyncUploadRequest,
+		IncomingRequest, IncomingRequestExt,
+		client::{
+			appservice::fed_proxy::unstable::Request as FedProxyRequest,
+			media::{
+				create_content::v3::Request as UploadRequest,
+				create_content_async::v3::Request as AsyncUploadRequest,
+			},
+			membership::is_joined::unstable::Request as IsJoinedRequest,
 		},
+		error::{DeserializationError, FromHttpRequestError},
 	},
 };
 use serde_json::{Value as JsonValue, from_slice};
-use tuwunel_core::{Err, Error, Result, err, implement, utils::string::EMPTY};
+use tuwunel_core::{
+	Err, Error, Result, err, implement, smallvec::SmallVec, utils::string::EMPTY,
+};
 use tuwunel_service::{Services, appservice::RegistrationInfo};
 
 use super::{
@@ -25,6 +32,8 @@ use super::{
 	request::{Request, from as request_from},
 };
 use crate::State;
+
+type PathArgs<'a> = SmallVec<[&'a str; 8]>;
 
 /// Extracts a typed Ruma request and its authentication context.
 ///
@@ -153,11 +162,11 @@ where
 			require_admin(services, sender).await?;
 		}
 
-		make_args(services, request, json_body?, auth)
+		make_args(services, request, json_body?, auth, route)
 	}
 }
 
-fn record_auth_context(span: &tracing::Span, auth: &Auth) {
+pub(super) fn record_auth_context(span: &tracing::Span, auth: &Auth) {
 	_ = auth
 		.sender_user
 		.as_deref()
@@ -183,7 +192,7 @@ fn record_auth_context(span: &tracing::Span, auth: &Auth) {
 /// POST and DELETE bodies on other routes become objects for UIA.
 /// A server-signed body must be canonical JSON because its signature covers only
 /// the canonical form; only a zero-byte body is authenticated without content.
-fn parse_json(
+pub(super) fn parse_json(
 	request: &Request,
 	route: TypeId,
 	scheme: Scheme,
@@ -263,6 +272,7 @@ fn make_args<T, const ADMIN: bool>(
 	request: Request,
 	json_body: Option<CanonicalJsonValue>,
 	auth: Auth,
+	route: TypeId,
 ) -> Result<Args<T, ADMIN>>
 where
 	T: IncomingRequest,
@@ -278,9 +288,10 @@ where
 		.map_or(request.body, serialize_body);
 
 	let rate_limit_ip = rate_limit_ip(&request.parts).map_err(|(_, message)| message);
-	let http_request = HttpRequest::from_parts(request.parts, body);
-	let body = T::try_from_http_request(http_request, &request.path)
-		.map_err(|e| err!(Request(BadJson(debug_warn!("{e}")))))?;
+	let path: PathArgs<'_> = request.path.iter().map(AsRef::as_ref).collect();
+	let http_request = HttpRequest::from_parts(request.parts, body.as_ref());
+	let body =
+		T::try_from_http_request(http_request, &path).map_err(|e| parse_error(route, &e))?;
 
 	Ok(Args {
 		body,
@@ -335,12 +346,46 @@ fn restore_body(
 /// Serializes a canonical body directly into the HTTP byte buffer.
 ///
 /// Canonical JSON values are always serializable, including restored UIA bodies.
-fn serialize_body(json_body: &CanonicalJsonValue) -> Bytes {
+pub(super) fn serialize_body(json_body: &CanonicalJsonValue) -> Bytes {
 	let mut buf = BytesMut::new().writer();
 
 	serde_json::to_writer(&mut buf, json_body).expect("value serialization can't fail");
 
 	buf.into_inner().freeze()
+}
+
+/// Maps a request that failed to parse to its error.
+///
+/// Malformed input answers `M_BAD_JSON`. On the routes whose MSC names
+/// parameter errors, an absent required field answers `M_MISSING_PARAM`
+/// instead, and any other unparsable value, path and query parameters
+/// included, answers `M_INVALID_PARAM`.
+fn parse_error(route: TypeId, error: &FromHttpRequestError) -> Error {
+	match error {
+		| _ if !names_param_errors(route) => err!(Request(BadJson(debug_warn!("{error}")))),
+		| error if is_missing_field(error) => err!(Request(MissingParam(debug_warn!("{error}")))),
+		| _ => err!(Request(InvalidParam(debug_warn!("{error}")))),
+	}
+}
+
+/// Identifies the routes whose MSC names the errcodes for unparsable input.
+///
+/// These are MSC4502's `is_joined` and MSC4512's `fed_proxy`.
+fn names_param_errors(route: TypeId) -> bool {
+	route == TypeId::of::<IsJoinedRequest>() || route == TypeId::of::<FedProxyRequest>()
+}
+
+/// Reports whether a body failed to parse on an absent required field.
+///
+/// serde_json does not expose the case structurally, so this reads the message
+/// serde's `de::Error::missing_field` writes. Only bodies are checked: neither
+/// route has a required query parameter, and a matched route has its path.
+fn is_missing_field(error: &FromHttpRequestError) -> bool {
+	matches!(
+		error,
+		FromHttpRequestError::Deserialization(DeserializationError::Json(error))
+			if error.is_data() && error.to_string().starts_with("missing field")
+	)
 }
 
 #[cfg(test)]
@@ -426,7 +471,6 @@ mod tests {
 			.into_parts();
 
 		let query = QueryParams {
-			access_token: None,
 			user_id: None,
 			device_id: None,
 			msc3202_device_id: None,

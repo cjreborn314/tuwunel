@@ -4,12 +4,12 @@
 //! insertion are coordinated under the caller's room state guard. Successfully
 //! persisted events are then queued for federation to participating servers.
 
-use std::{collections::HashSet, iter::once, time::Duration};
+use std::{borrow::Borrow, iter::once, time::Duration};
 
 use futures::{FutureExt, StreamExt};
 use ruma::{
-	CanonicalJsonObject, CanonicalJsonValue, MilliSecondsSinceUnixEpoch, OwnedEventId,
-	OwnedServerName, RoomId, UserId,
+	CanonicalJsonObject, CanonicalJsonValue, EventId, MilliSecondsSinceUnixEpoch, OwnedEventId,
+	OwnedServerName, RoomId, ServerName, UserId,
 	events::{
 		TimelineEventType,
 		room::member::{MembershipState, RoomMemberEventContent},
@@ -19,15 +19,15 @@ use ruma::{
 };
 use tuwunel_core::{
 	Err, Result, err, implement,
-	utils::{BoolExt, IterStream, random_string, result::NotFound, time::now},
+	utils::{BoolExt, IterStream, ReadyExt, random_string, result::NotFound, time::now},
 };
 use tuwunel_matrix::{
 	StateKey,
 	event::Event,
-	pdu::{PduBuilder, PduEvent},
+	pdu::{PduBuilder, PduEvent, RawPduId},
 };
 
-use super::RoomMutexGuard;
+use super::{RoomMutexGuard, SendGuard};
 
 const NONCE_KEY: &str = "uwu.woof";
 
@@ -97,17 +97,8 @@ pub async fn build_and_store_pdu(
 	room_id: &RoomId,
 	state_lock: &RoomMutexGuard,
 ) -> Result<(OwnedEventId, Result)> {
-	let pdu_builder = if pdu_builder.event_type == TimelineEventType::RoomMember {
-		self.sanitize_member_authorisation(pdu_builder, room_id)
-			.boxed() // size firewall
-			.await?
-	} else {
-		pdu_builder
-	};
-
 	let (pdu, pdu_json) = self
-		.create_hash_and_sign_event(pdu_builder, sender, room_id, state_lock)
-		.boxed() // query-depth firewall
+		.build_pdu(pdu_builder, sender, room_id, state_lock)
 		.await?;
 
 	let event_id = pdu.event_id().to_owned();
@@ -124,6 +115,139 @@ pub async fn build_and_store_pdu(
 		| Ok(()) => Ok((event_id, Err(error))),
 		| Err(_) => Err(error),
 	}
+}
+
+/// Builds and appends a client's message event, leaving the room unlocked while
+/// its policy server signs it.
+///
+/// Without a policy server, and for a redaction, this is `build_and_append_pdu`
+/// under one continuous hold. Otherwise the event is built under the state
+/// guard, which is released for the signing round trip and taken again to store
+/// the event beside whatever landed meanwhile. A change of room state or of its
+/// policy server in that window discards the event, which is built and signed
+/// again under the new guard; the send guard keeps the room's message sends in
+/// order across it.
+#[implement(super::Service)]
+#[tracing::instrument(
+	name = "append_message",
+	level = "debug",
+	skip_all,
+	fields(%room_id),
+)]
+pub async fn build_and_append_message(
+	&self,
+	pdu_builder: PduBuilder,
+	sender: &UserId,
+	room_id: &RoomId,
+	state_lock: RoomMutexGuard,
+	_send_lock: &SendGuard,
+) -> Result<OwnedEventId> {
+	// Whether the sender may redact depends on the redacted event, not only on
+	// room state.
+	let outgoing = self
+		.services
+		.event_handler
+		.outgoing_policy(room_id, &pdu_builder.event_type, pdu_builder.state_key.as_deref())
+		.map(|outgoing| {
+			outgoing.filter(|_| pdu_builder.event_type != TimelineEventType::RoomRedaction)
+		})
+		.await;
+
+	let Some(outgoing) = outgoing else {
+		return self
+			.build_and_append_pdu(pdu_builder, sender, room_id, &state_lock)
+			.await;
+	};
+
+	let rebuild = pdu_builder.clone();
+	let (pdu, pdu_json) = self
+		.build_pdu(pdu_builder, sender, room_id, &state_lock)
+		.await?;
+
+	self.check_signed_pdu(&pdu, sender).await?;
+
+	let built = self
+		.services
+		.state
+		.get_room_shortstatehash(room_id)
+		.await?;
+
+	drop(state_lock);
+
+	let pdu_json = self
+		.services
+		.event_handler
+		.sign_outgoing_with(&outgoing, pdu_json, &pdu)
+		.boxed() // size firewall
+		.await?;
+
+	let state_lock = self.services.state.mutex.lock(room_id).await;
+
+	// A server holding the event, its policy server among them, relayed it back.
+	if let Some(pdu_id) = self.get_pdu_id(pdu.event_id()).await.optional()? {
+		self.enqueue_federation(&pdu, &pdu_id).await?;
+
+		return Ok(pdu.event_id().to_owned());
+	}
+
+	let current = self
+		.services
+		.state
+		.get_room_shortstatehash(room_id)
+		.await?;
+
+	// Redacting the policy event changes the room's policy server, not its state.
+	let moved = current != built
+		|| self
+			.services
+			.event_handler
+			.outgoing_policy(room_id, pdu.kind(), pdu.state_key())
+			.map(|policy| policy.is_none_or(|policy| policy != outgoing))
+			.await;
+
+	if moved {
+		return self
+			.build_and_append_pdu(rebuild, sender, room_id, &state_lock)
+			.boxed() // size firewall
+			.await;
+	}
+
+	// Leaves that landed meanwhile stay beside the event, as on the receive path.
+	let remaining = self
+		.services
+		.event_handler
+		.compute_remaining_extremities(room_id, &pdu)
+		.await;
+
+	let leaves = remaining
+		.iter()
+		.map(Borrow::borrow)
+		.chain(once(pdu.event_id()));
+
+	self.store_signed_pdu(&pdu, pdu_json, leaves, &state_lock)
+		.boxed() // size firewall
+		.await
+}
+
+#[implement(super::Service)]
+async fn build_pdu(
+	&self,
+	pdu_builder: PduBuilder,
+	sender: &UserId,
+	room_id: &RoomId,
+	state_lock: &RoomMutexGuard,
+) -> Result<(PduEvent, CanonicalJsonObject)> {
+	let pdu_builder = if pdu_builder.event_type == TimelineEventType::RoomMember {
+		self.sanitize_member_authorisation(pdu_builder, room_id)
+			.boxed() // size firewall
+			.await?
+	} else {
+		pdu_builder
+	};
+
+	self.create_hash_and_sign_event(pdu_builder, sender, room_id, state_lock)
+		.boxed() // query-depth firewall
+		.await
 }
 
 /// Builds, signs, and persists a room's create event under the placeholder
@@ -274,25 +398,60 @@ async fn append_signed_pdu(
 	sender: &UserId,
 	state_lock: &RoomMutexGuard,
 ) -> Result<OwnedEventId> {
+	self.check_signed_pdu(&pdu, sender).await?;
+
+	let pdu_json = self.with_policy_signature(pdu_json, &pdu).await?;
+
+	// The event cites the room's forward extremities and takes their place.
+	self.store_signed_pdu(&pdu, pdu_json, once(pdu.event_id()), state_lock)
+		.await
+}
+
+/// Refuses a local event this server never lets out: a forbidden change to
+/// the admins room, or a redaction its sender may not make.
+///
+/// Both checks read room state, so they run under the state guard the event
+/// was built under.
+#[implement(super::Service)]
+#[tracing::instrument(level = "debug", skip_all)]
+async fn check_signed_pdu(&self, pdu: &PduEvent, sender: &UserId) -> Result {
 	if self
 		.services
 		.admin
 		.is_admin_room(pdu.room_id())
 		.await
 	{
-		self.check_pdu_for_admin_room(&pdu, sender)
+		self.check_pdu_for_admin_room(pdu, sender)
 			.boxed() // cold arm: admin room
 			.await?;
 	}
 
 	if *pdu.kind() == TimelineEventType::RoomRedaction {
-		self.check_redaction_authorized(&pdu)
+		self.check_redaction_authorized(pdu)
 			.boxed() // query-depth firewall
 			.await?;
 	}
 
-	let pdu_json = self.with_policy_signature(pdu_json, &pdu).await?;
+	Ok(())
+}
 
+/// Stores a checked and signed event under the room's state guard, then queues
+/// it for federation.
+///
+/// `leaves` replace the room's forward extremities. A queueing failure is
+/// returned for an event already in the room.
+#[implement(super::Service)]
+#[tracing::instrument(level = "debug", skip_all)]
+async fn store_signed_pdu<'a, Leaves>(
+	&'a self,
+	pdu: &'a PduEvent,
+	pdu_json: CanonicalJsonObject,
+	leaves: Leaves,
+	state_lock: &'a RoomMutexGuard,
+) -> Result<OwnedEventId>
+where
+	Leaves: Iterator<Item = &'a EventId> + Send + 'a,
+{
 	//TODO: Use proper room version here
 	if *pdu.kind() == TimelineEventType::RoomCreate && pdu.room_id().server_name().is_none() {
 		self.reserve_room_id(pdu.room_id()).await?;
@@ -300,71 +459,75 @@ async fn append_signed_pdu(
 
 	// Store the event snapshot first; append_pdu installs current state after
 	// the timeline row exists and before publishing its stream count.
-	let statehashid = self.services.state.append_to_state(&pdu).await?;
+	let statehashid = self.services.state.append_to_state(pdu).await?;
 
 	let pdu_id = self
-		.append_pdu(
-			&pdu,
-			pdu_json,
-			// Since this PDU references all pdu_leaves we can update the leaves
-			// of the room
-			once(pdu.event_id()),
-			Some(statehashid),
-			state_lock,
-		)
+		.append_pdu(pdu, pdu_json, leaves, Some(statehashid), state_lock)
 		.boxed() // size firewall
 		.await?;
 
-	let mut servers: HashSet<OwnedServerName> = self
+	self.enqueue_federation(pdu, &pdu_id).await?;
+
+	Ok(pdu.event_id().to_owned())
+}
+
+/// Queues a stored event for the other servers in its room.
+///
+/// A member event's target server is included, so the server of a kicked or
+/// banned member learns of it.
+#[implement(super::Service)]
+#[tracing::instrument(level = "debug", skip_all)]
+async fn enqueue_federation(&self, pdu: &PduEvent, pdu_id: &RawPduId) -> Result {
+	let ours = self.services.globals.server_name();
+	let servers: Vec<OwnedServerName> = self
 		.services
 		.state_cache
 		.room_servers(pdu.room_id())
+		.chain(member_target_server(pdu).into_iter().stream())
+		.ready_filter(|&server| server != ours)
 		.map(ToOwned::to_owned)
 		.collect()
 		.await;
 
-	// In case we are kicking or banning a user, we need to inform their server of
-	// the change
-	if *pdu.kind() == TimelineEventType::RoomMember
-		&& let Some(state_key_uid) = &pdu
-			.state_key
-			.as_ref()
-			.and_then(|state_key| UserId::parse(state_key.as_str()).ok())
-	{
-		servers.insert(state_key_uid.server_name().to_owned());
-	}
-
-	// Remove our server from the server list since it will be added to it by
-	// room_servers() and/or the if statement above
-	servers.remove(self.services.globals.server_name());
+	// The member's target server may also be in the room.
+	let servers = sorted_unique(servers);
 
 	self.services
 		.sending
-		.send_pdu_servers(servers.iter().map(AsRef::as_ref).stream(), &pdu_id)
-		.await?;
+		.send_pdu_servers(servers.iter().map(AsRef::as_ref).stream(), pdu_id)
+		.await
+}
 
-	Ok(pdu.event_id().to_owned())
+fn sorted_unique(mut servers: Vec<OwnedServerName>) -> Vec<OwnedServerName> {
+	servers.sort_unstable();
+	servers.dedup();
+	servers
+}
+
+fn member_target_server(pdu: &PduEvent) -> Option<&ServerName> {
+	pdu.state_key()
+		.filter(|_| *pdu.kind() == TimelineEventType::RoomMember)
+		.and_then(|key| <&UserId>::try_from(key).ok())
+		.map(UserId::server_name)
 }
 
 /// Has the room's policy server, if any, sign an event before it is federated.
 ///
 /// Per [MSC4284](https://github.com/matrix-org/matrix-spec-proposals/pull/4284)
-/// a refusal is an error, while a transport failure lets the event go out
-/// unsigned.
+/// a refusal is an error. So is a policy server that gives no verdict, unless
+/// `fail_open` is set or the event is a leave, a kick or a ban.
 #[implement(super::Service)]
 #[tracing::instrument(skip_all, level = "debug")]
 async fn with_policy_signature(
 	&self,
-	mut pdu_json: CanonicalJsonObject,
+	pdu_json: CanonicalJsonObject,
 	pdu: &PduEvent,
 ) -> Result<CanonicalJsonObject> {
 	self.services
 		.event_handler
-		.sign_outgoing_pdu(&mut pdu_json, pdu)
+		.sign_outgoing_pdu(pdu_json, pdu)
 		.boxed() // size firewall
-		.await?;
-
-	Ok(pdu_json)
+		.await
 }
 
 /// Allocates the short ID of a room named by its create event's hash.

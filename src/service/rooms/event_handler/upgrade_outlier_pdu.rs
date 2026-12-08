@@ -2,13 +2,14 @@ use std::{borrow::Borrow, collections::HashMap, iter::once, sync::Arc, time::Ins
 
 use futures::{FutureExt, StreamExt};
 use ruma::{
-	CanonicalJsonObject, EventId, OwnedEventId, RoomId, RoomVersionId, ServerName,
-	room_version_rules::RoomVersionRules,
+	CanonicalJsonObject, OwnedEventId, RoomId, RoomVersionId, ServerName,
+	events::room::member::MembershipState, room_version_rules::RoomVersionRules,
 };
 use tuwunel_core::{
 	Result, debug, debug_info, debug_warn, implement, is_equal_to, trace,
 	utils::{
-		BoolExt,
+		BoolExt, IterStream,
+		future::ExtExt,
 		stream::{BroadbandExt, ReadyExt},
 	},
 	warn,
@@ -22,8 +23,7 @@ use tuwunel_matrix::{
 
 use super::{
 	backoff::{Context, Disposition, UPGRADE_RETRY},
-	handle_prev_pdu::PrevUpgrade,
-	policy_server::PolicyCheck,
+	eval::Eval,
 	state_local_build::WalkMode,
 };
 use crate::rooms::{
@@ -68,17 +68,19 @@ enum Standing {
 )]
 pub(super) async fn upgrade_outlier_to_timeline_pdu(
 	&self,
-	PrevUpgrade {
-		origin,
+	eval @ Eval {
 		room_id,
+		event_id,
 		room_version,
 		recursion_level,
 		create_event_id,
 		..
-	}: PrevUpgrade<'_>,
+	}: Eval<'_>,
 	incoming_pdu: PduEvent,
 	mut pdu_json: CanonicalJsonObject,
 ) -> Result<Option<(RawPduId, bool)>> {
+	debug_assert_eq!(event_id, incoming_pdu.event_id(), "the evaluation names the event");
+
 	// Skip the PDU if we already have it as a timeline event
 	if let Ok(pdu_id) = self
 		.services
@@ -97,6 +99,7 @@ pub(super) async fn upgrade_outlier_to_timeline_pdu(
 
 	trace!(format = ?room_rules.event_format, "Checking format");
 	check_rules(&pdu_json, &room_rules.event_format)?;
+	self.check_event_provenance(&incoming_pdu, &room_rules, Some(create_event_id))?;
 
 	let Standing::Evaluate(cleared) = self
 		.soft_fail_standing(&incoming_pdu, &room_rules, &mut pdu_json)
@@ -106,14 +109,7 @@ pub(super) async fn upgrade_outlier_to_timeline_pdu(
 	};
 
 	let (state_at_incoming_event, resolved_via) = self
-		.resolve_state_at_incoming_event(
-			origin,
-			room_id,
-			&incoming_pdu,
-			room_version,
-			recursion_level,
-			create_event_id,
-		)
+		.resolve_state_at_incoming_event(eval, &incoming_pdu)
 		.await?;
 
 	self.auth_check_outlier_pdu(room_id, &incoming_pdu, &room_rules, &state_at_incoming_event)
@@ -136,32 +132,24 @@ pub(super) async fn upgrade_outlier_to_timeline_pdu(
 
 	let soft_fail = soft_fail_pre || soft_fail_current_state;
 
-	let mut extremities = self
+	// MSC4354: a sticky event redacted while withheld stays withheld.
+	if cleared && !soft_fail && self.sticky_stays_withheld(&incoming_pdu).await {
+		drop(state_lock);
+		return Ok(None);
+	}
+
+	// MSC4354: read before state preparation, which records the server as present.
+	let joining_server = self
+		.joining_server(room_id, &incoming_pdu, soft_fail)
+		.await;
+
+	let extremities = self
 		.compute_remaining_extremities(room_id, &incoming_pdu)
 		.await;
 
-	let config = &self.services.server.config;
-	let max = config.rooms.extremities.max;
-	let len = extremities
-		.len()
-		.saturating_add(usize::from(!soft_fail));
-
-	if max > 0 && len > max {
-		let goal = prune_goal(
-			len,
-			max,
-			config.rooms.extremities.emergency_max,
-			config.rooms.extremities.prune_batch,
-		);
-
-		let summary = self
-			.services
-			.state
-			.prune_forward_extremities(room_id, &mut extremities, goal, Trigger::Receive)
-			.await;
-
-		debug!(?summary, "Pruned forward extremities over the cap.");
-	}
+	let extremities = self
+		.prune_extremities_over_cap(room_id, extremities, soft_fail)
+		.await;
 
 	trace!("Compressing state...");
 	let state_ids_compressed: Arc<CompressedState> = self
@@ -184,7 +172,7 @@ pub(super) async fn upgrade_outlier_to_timeline_pdu(
 	}
 
 	// A soft-failed event is not a forward extremity, so it never drives the
-	// room's current state; only an accepted state event resolves forward.
+	// room's current state; an accepted state event or soft-failed branch does.
 	let shortstatehash = self
 		.prepare_accepted_state_after(
 			room_id,
@@ -232,6 +220,14 @@ pub(super) async fn upgrade_outlier_to_timeline_pdu(
 			.pdu_metadata
 			.mark_event_soft_failed(incoming_pdu.event_id());
 
+		// MSC4354: a change to the state that alone refused it weighs it again.
+		if soft_fail_current_state && !soft_fail_pre {
+			self.services
+				.sticky
+				.withhold(room_id, &incoming_pdu)
+				.await;
+		}
+
 		self.record_outcome(Context::Upgrade, incoming_pdu.event_id(), Disposition::Transient);
 
 		drop(state_lock);
@@ -248,6 +244,14 @@ pub(super) async fn upgrade_outlier_to_timeline_pdu(
 
 	drop(state_lock);
 
+	if let Some(server) = joining_server {
+		self.services
+			.sticky
+			.send_to_joined_server(room_id, server)
+			.boxed() // cold arm
+			.await;
+	}
+
 	if cleared {
 		self.services
 			.pdu_metadata
@@ -263,6 +267,102 @@ pub(super) async fn upgrade_outlier_to_timeline_pdu(
 	);
 
 	Ok(pdu_id.zip(Some(true)))
+}
+
+/// Whether a sticky event leaving the soft-failed set stays withheld, having
+/// been redacted meanwhile (MSC4354).
+///
+/// Its outcome is recorded when it does. The caller holds the room's state
+/// lock, as the redaction marker's writer does, so no redaction lands between
+/// this check and the promotion.
+#[implement(super::Service)]
+async fn sticky_stays_withheld(&self, pdu: &PduEvent) -> bool {
+	let refused = self
+		.services
+		.sticky
+		.promotion_refused(pdu.room_id(), pdu)
+		.await;
+
+	if refused {
+		self.record_outcome(Context::Upgrade, pdu.event_id(), Disposition::Transient);
+		debug!(event_id = %pdu.event_id(), "Redacted sticky event stays withheld.");
+	}
+
+	refused
+}
+
+/// The server of a remote user whose join brings it into the room for the
+/// first time (MSC4354).
+///
+/// Read under the room's state lock, before state preparation records the
+/// server as present. A soft-failed join brings no server in.
+#[implement(super::Service)]
+async fn joining_server<'a>(
+	&self,
+	room_id: &RoomId,
+	pdu: &'a PduEvent,
+	soft_fail: bool,
+) -> Option<&'a ServerName> {
+	let server = pdu.sender().server_name();
+	let joining = !soft_fail
+		&& !self.services.globals.server_is_ours(server)
+		&& pdu.membership_for(pdu.sender()) == Some(MembershipState::Join);
+
+	joining
+		.then_async(async || {
+			self.services
+				.state_cache
+				.server_in_room(server, room_id)
+				.await
+				.is_false()
+				.then_some(server)
+		})
+		.await
+		.flatten()
+}
+
+/// Prunes the room's forward extremities over the configured cap, counting the
+/// incoming event among them unless it is soft-failed.
+///
+/// Extremities within the cap, or under no cap, come back as they went in.
+#[implement(super::Service)]
+async fn prune_extremities_over_cap(
+	&self,
+	room_id: &RoomId,
+	extremities: Vec<OwnedEventId>,
+	soft_fail: bool,
+) -> Vec<OwnedEventId> {
+	let config = &self.services.server.config.rooms.extremities;
+	let len = extremities
+		.len()
+		.saturating_add(usize::from(!soft_fail));
+
+	if config.max == 0 || len <= config.max {
+		return extremities;
+	}
+
+	let goal = prune_goal(len, config.max, config.emergency_max, config.prune_batch);
+
+	self.prune_extremities(room_id, extremities, goal)
+		.await
+}
+
+#[implement(super::Service)]
+#[tracing::instrument(level = "trace", skip_all)]
+async fn prune_extremities(
+	&self,
+	room_id: &RoomId,
+	mut extremities: Vec<OwnedEventId>,
+	goal: usize,
+) -> Vec<OwnedEventId> {
+	let summary = self
+		.services
+		.state
+		.prune_forward_extremities(room_id, &mut extremities, goal, Trigger::Receive)
+		.await;
+
+	debug!(?summary, "Pruned forward extremities over the cap.");
+	extremities
 }
 
 #[implement(super::Service)]
@@ -374,6 +474,12 @@ async fn soft_fail_standing(
 		.compute_soft_fail(incoming_pdu, room_rules, pdu_json)
 		.await?
 	{
+		// MSC4354: refused before the state check, it no longer waits on state.
+		self.services
+			.sticky
+			.forfeit(incoming_pdu.room_id(), incoming_pdu)
+			.await;
+
 		self.record_outcome(Context::Upgrade, event_id, Disposition::Transient);
 
 		debug!(%event_id, "Still soft failed.");
@@ -386,12 +492,10 @@ async fn soft_fail_standing(
 #[implement(super::Service)]
 async fn resolve_state_at_incoming_event(
 	&self,
-	origin: &ServerName,
-	room_id: &RoomId,
+	eval @ Eval {
+		room_id, room_version, create_event_id, ..
+	}: Eval<'_>,
 	incoming_pdu: &PduEvent,
-	room_version: &RoomVersionId,
-	recursion_level: usize,
-	create_event_id: &EventId,
 ) -> Result<(HashMap<u64, OwnedEventId>, ResolvedVia)> {
 	// 10. Fetch missing state and auth chain events by calling /state_ids at
 	//     backwards extremities doing all the checks in this list starting at 1.
@@ -450,14 +554,7 @@ async fn resolve_state_at_incoming_event(
 	}
 
 	let state = self
-		.fetch_state(
-			origin,
-			room_id,
-			incoming_pdu.event_id(),
-			room_version,
-			recursion_level,
-			create_event_id,
-		)
+		.fetch_state(eval)
 		.boxed() // cold arm: federation fallback
 		.await?
 		.expect("fetch_state always resolves state to some");
@@ -517,17 +614,24 @@ async fn compute_soft_fail(
 				.await?,
 	};
 
-	// MSC4284: soft-fail when the policy server rejects the event.
-	Ok(soft_fail_redact
-		|| matches!(
-			self.verify_or_fetch_inbound_policy_signature(pdu_json, incoming_pdu)
-				.await,
-			PolicyCheck::Invalid,
-		))
+	// MSC4284: soft-fail when the policy server refuses the event or gives no
+	// verdict on it.
+	let soft_fail = soft_fail_redact
+		|| self
+			.verify_or_fetch_inbound_policy_signature(pdu_json, incoming_pdu)
+			.await
+			.soft_fails();
+
+	Ok(soft_fail)
 }
 
+/// The room's forward extremities that stay beside an event appended now: those
+/// it does not cite and no stored event references.
+///
+/// An event received over federation and a client message signed outside the
+/// room's lock both store their leaves this way.
 #[implement(super::Service)]
-async fn compute_remaining_extremities(
+pub(crate) async fn compute_remaining_extremities(
 	&self,
 	room_id: &RoomId,
 	incoming_pdu: &PduEvent,
@@ -567,6 +671,11 @@ async fn compute_remaining_extremities(
 	extremities
 }
 
+/// Resolves the room's next current state when an accepted event moves it.
+///
+/// A state event always moves it. So does an event naming a soft-failed prev,
+/// whose branch state may hold the soft-failed event and now meets current
+/// state at a forward extremity; resolution decides whether that event stays.
 #[implement(super::Service)]
 async fn prepare_accepted_state_after(
 	&self,
@@ -577,10 +686,10 @@ async fn prepare_accepted_state_after(
 	soft_fail: bool,
 	state_lock: &RoomMutexGuard,
 ) -> Result<Option<u64>> {
-	incoming_pdu
-		.state_key()
-		.is_some()
-		.and_is(!soft_fail)
+	let moves_state = !soft_fail
+		&& (incoming_pdu.state_key().is_some() || self.adopts_soft_failed(incoming_pdu).await);
+
+	moves_state
 		.then_async(|| {
 			self.resolve_and_prepare_state_after(
 				room_id,
@@ -589,9 +698,21 @@ async fn prepare_accepted_state_after(
 				state_at_incoming_event,
 				state_lock,
 			)
-			.boxed() // cold arm: state event
+			.boxed() // cold arm: state event or adopted branch
 		})
 		.map(Option::transpose)
+		.await
+}
+
+#[implement(super::Service)]
+async fn adopts_soft_failed(&self, pdu: &PduEvent) -> bool {
+	pdu.prev_events()
+		.stream()
+		.any(|prev| {
+			self.services
+				.pdu_metadata
+				.is_event_soft_failed(prev)
+		})
 		.await
 }
 
@@ -630,7 +751,7 @@ async fn resolve_and_prepare_state_after(
 	trace!("Resolving new room state.");
 	let new_room_state = self
 		.resolve_state(room_id, room_version, state_after)
-		.boxed() // size firewall
+		.debug_boxed() // size firewall
 		.await?;
 
 	trace!("Saving resolved state.");

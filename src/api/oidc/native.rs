@@ -2,8 +2,9 @@ use std::{fmt::Write, net::IpAddr};
 
 use axum::{
 	extract::{Form, Request, State},
-	response::{Redirect, Response},
+	response::{IntoResponse, Redirect, Response},
 };
+use axum_extra::extract::cookie::CookieJar;
 use const_str::format as const_format;
 use http::StatusCode;
 use itertools::Either::{Left, Right};
@@ -16,7 +17,12 @@ use tuwunel_core::{
 	config::IdentityProvider,
 	err,
 	smallstr::SmallString,
-	utils::{self, BoolExt, hash::verify_password, html::escape as html_escape},
+	utils::{
+		BoolExt,
+		hash::verify_password,
+		html::{escape as html_escape, escape_template_value},
+	},
+	warn,
 };
 use tuwunel_service::{Services, users::Register};
 use url::Url;
@@ -27,8 +33,9 @@ use super::{
 		account_sso_redirect, validate_account_action,
 	},
 	authorization_sso_url,
-	device::device_sso_redirect,
-	require_account_usable, url_encode,
+	browser_session::{session_cookie, session_token},
+	device::{device_callback_url, device_sso_redirect},
+	mint_login_token, require_account_usable, url_encode,
 };
 use crate::{ClientIp, RateLimitIp};
 
@@ -38,8 +45,6 @@ type AccountAction = SmallString<[u8; 32]>;
 type DeviceId = SmallString<[u8; 24]>;
 type IdpId = SmallString<[u8; 32]>;
 type ProviderChoice<'a> = (&'a str, &'a str);
-
-const LOGIN_TOKEN_LENGTH: usize = 32;
 
 #[derive(Debug, Default, Deserialize)]
 struct NativeQuery {
@@ -210,9 +215,10 @@ pub(crate) async fn native_submit_route(
 	State(services): State<crate::State>,
 	ClientIp(client): ClientIp,
 	address: LoginAddress,
+	cookies: CookieJar,
 	Form(body): Form<NativeSubmit>,
 ) -> Response {
-	match native_submit(&services, client, address, &body).await {
+	match native_submit(&services, client, address, &body, session_token(&cookies)).await {
 		| Ok(response) => response,
 		| Err(e) => render_submit_error(&services, &body, &e).await,
 	}
@@ -223,6 +229,7 @@ async fn native_submit(
 	client: IpAddr,
 	address: LoginAddress,
 	body: &NativeSubmit,
+	replaces: Option<&str>,
 ) -> Result<Response> {
 	require_native(services)?;
 	// Always-on anti-brute-force floor; the oidc_rc_* throttle below is opt-in.
@@ -236,20 +243,24 @@ async fn native_submit(
 		body.device_id.as_deref(),
 	)?;
 
-	let user_id = match context {
+	let (user_id, hash) = match context {
 		| Flow::Authorization(req_id) =>
 			authenticate_local(services, req_id, address, body).await?,
-		| _ => verify_credentials(services, &body.username, &body.password, address).await?,
+		| _ => verify_credentials(services, &body.username, &body.password, address)
+			.await
+			.map(|(user_id, hash)| (user_id, Some(hash)))?,
 	};
 
-	let token = utils::random_string(LOGIN_TOKEN_LENGTH);
-	let _expires_in = services
-		.users
-		.create_login_token(&user_id, &token);
-
+	let token = mint_login_token(services, &user_id);
 	let redirect = complete_redirect(services, context, &token)?;
+	let session = services
+		.users
+		.create_browser_session(&user_id, hash.as_deref(), replaces)
+		.await;
 
-	Ok(account_redirect_response(redirect))
+	let response = account_redirect_response(redirect);
+
+	Ok((session.map(session_cookie), response).into_response())
 }
 
 /// Re-render the page a failed submission came from, carrying its error.
@@ -288,39 +299,56 @@ async fn render_submit_error(
 ///
 /// A request bound to a provider is refused before any credential is checked.
 /// A login claims the request once the password verifies, and registration
-/// claims it before creating the account.
+/// claims it before creating the account. Returns the account and the hash its
+/// password verified against. A registration reads the stored hash back and
+/// returns it only while it still verifies the password just registered, so a
+/// password write since then starts no session, and it returns no hash when the
+/// stored one cannot be read.
 async fn authenticate_local(
 	services: &Services,
 	req_id: &str,
 	address: LoginAddress,
 	body: &NativeSubmit,
-) -> Result<OwnedUserId> {
+) -> Result<(OwnedUserId, Option<String>)> {
 	let oidc = services.oauth.get_server()?;
 
 	oidc.check_local_auth_request(req_id).await?;
 
 	if body.mode.as_deref() == Some("register") {
-		return do_register(services, req_id, body).await;
+		let user_id = do_register(services, req_id, body).await?;
+		let hash = services
+			.users
+			.password_hash(&user_id)
+			.await
+			.inspect_err(
+				|error| warn!(%user_id, %error, "Unreadable password after registration"),
+			)
+			.ok()
+			.filter(|hash| verify_password(&body.password, hash).is_ok());
+
+		return Ok((user_id, hash));
 	}
 
-	let user_id = verify_credentials(services, &body.username, &body.password, address).await?;
+	let (user_id, hash) =
+		verify_credentials(services, &body.username, &body.password, address).await?;
 
 	oidc.bind_auth_request_to_local(req_id).await?;
 
-	Ok(user_id)
+	Ok((user_id, Some(hash)))
 }
 
 /// Authenticate a local account by password, mirroring the `/login` password
 /// flow (`password_login`).
 ///
 /// Refused while password login is disabled. Only password-origin accounts
-/// pass, and every credential failure returns one uniform error.
+/// pass, and every credential failure returns one uniform error. Returns the
+/// account and the hash its password verified against.
 async fn verify_credentials(
 	services: &Services,
 	username: &str,
 	password: &str,
 	address: LoginAddress,
-) -> Result<OwnedUserId> {
+) -> Result<(OwnedUserId, String)> {
 	if !services.config.authentication.login.with_password {
 		return Err!(Request(Forbidden("Password login is disabled on this server.")));
 	}
@@ -384,7 +412,7 @@ async fn verify_credentials(
 
 	require_account_usable(services, &user_id).await?;
 
-	Ok(user_id)
+	Ok((user_id, hash))
 }
 
 async fn do_register(
@@ -531,11 +559,7 @@ fn complete_redirect(services: &Services, flow: Flow<'_>, login_token: &str) -> 
 	let base = issuer.trim_end_matches('/');
 
 	let url = match flow {
-		| Flow::Device(user_code) =>
-			Url::parse_with_params(&format!("{base}/_tuwunel/oidc/device_callback"), [
-				("user_code", user_code),
-				("loginToken", login_token),
-			]),
+		| Flow::Device(user_code) => device_callback_url(base, user_code, login_token),
 		| Flow::Authorization(req_id) =>
 			Url::parse_with_params(&format!("{base}/_tuwunel/oidc/_complete"), [
 				("oidc_req_id", req_id),
@@ -760,9 +784,7 @@ where
 	let options = providers
 		.into_iter()
 		.map(|(id, name)| {
-			let name = html_escape(name)
-				.replace('{', "&#123;")
-				.replace('}', "&#125;");
+			let name = escape_template_value(name);
 
 			(url_encode(id), name)
 		})

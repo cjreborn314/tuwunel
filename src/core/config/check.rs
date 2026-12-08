@@ -16,6 +16,7 @@ use either::Either;
 use http::HeaderValue;
 use itertools::Itertools;
 use regex::RegexSet;
+use ruma::api::client::rtc::RtcTransport;
 use url::Url;
 
 use super::{
@@ -25,8 +26,8 @@ use super::{
 use crate::{
 	Config, Err, Result, debug, debug_info, err, error,
 	utils::{
-		is_secret_set,
-		string::{equals_any, is_opaque_id},
+		BoolExt, is_secret_set,
+		string::{equals_any, is_namespaced_id, is_opaque_id},
 		sys::storage::{Filesystem, filesystem_from_path},
 		time::timepoint_from_now,
 	},
@@ -65,6 +66,14 @@ pub fn reload(old: &Config, new: &Config) -> Result {
 		return Err!(Config(
 			"storage_provider",
 			"Storage providers cannot be changed at runtime; restart the server to apply this \
+			 change."
+		));
+	}
+
+	if new.livekit.settings() != old.livekit.settings() {
+		return Err!(Config(
+			"livekit",
+			"LiveKit settings cannot be changed at runtime; restart the server to apply this \
 			 change."
 		));
 	}
@@ -116,6 +125,7 @@ pub fn check(config: &Config) -> Result {
 	check_typing_timeouts(config)?;
 	check_password_hashing(config)?;
 	check_jwt(config)?;
+	check_livekit(config)?;
 	check_turn_and_media_misc(config)?;
 	check_url_previews(config)?;
 	check_room_version(config)?;
@@ -125,6 +135,7 @@ pub fn check(config: &Config) -> Result {
 	warn_native_auth_without_sign_in(config);
 	check_media_providers(config)?;
 	check_well_known_support_contact_validity(config)?;
+	check_well_known_rtc_transports(config)?;
 	check_email(config)?;
 
 	Ok(())
@@ -192,6 +203,18 @@ fn check_relation_limits(config: &Config) -> Result {
 	{
 		return Err!(Config(
 			"rooms.redaction.thread_latest_reply_search_limit",
+			"Must be greater than zero"
+		));
+	}
+
+	if config
+		.rooms
+		.relations
+		.thread_summary_search_limit
+		.eq(&0)
+	{
+		return Err!(Config(
+			"rooms.relations.thread_summary_search_limit",
 			"Must be greater than zero"
 		));
 	}
@@ -599,6 +622,51 @@ fn check_jwt(config: &Config) -> Result {
 	Ok(())
 }
 
+fn check_livekit(config: &Config) -> Result {
+	let livekit = &config.livekit;
+	let settings = livekit.settings();
+
+	if settings.iter().all(Option::is_none) {
+		return Ok(());
+	}
+
+	if cfg!(not(feature = "livekit")) {
+		return Err!(Config(
+			"livekit",
+			"tuwunel was not built with LiveKit support (\"livekit\")"
+		));
+	}
+
+	let Some((url, ..)) = livekit.enabled() else {
+		let unset = ["url", "api_key", "api_secret"]
+			.into_iter()
+			.zip(settings)
+			.filter(|(_, value)| value.is_none())
+			.map(|(name, _)| name)
+			.join(", ");
+
+		return Err!(Config(
+			"livekit",
+			"LiveKit needs url, api_key and api_secret together; unset: {unset}."
+		));
+	};
+
+	// Neither refusal quotes the url, which may hold a password.
+	let url = Url::parse(url)
+		.ok()
+		.filter(|url| matches!(url.scheme(), "ws" | "wss"))
+		.ok_or_else(|| {
+			err!(Config("livekit.url", "LiveKit url is not a ws:// or wss:// URL."))
+		})?;
+
+	// Clients are sent the url as written.
+	let anonymous = url.username().is_empty() && url.password().is_none();
+
+	BoolExt::ok_or_else(anonymous, || {
+		err!(Config("livekit.url", "LiveKit url must not carry a user name or password."))
+	})
+}
+
 fn check_turn_and_media_misc(config: &Config) -> Result {
 	check_turn(&config.turn)?;
 
@@ -945,6 +1013,36 @@ fn check_identity_providers(config: &Config) -> Result {
 			});
 	}
 
+	config
+		.identity_provider
+		.values()
+		.filter_map(|provider| Some((provider.id(), provider.moved_callback_url()?)))
+		.for_each(|(provider, callback_url)| {
+			warn!(
+				provider,
+				%callback_url,
+				"This identity provider's `callback_url` uses the legacy path under \
+				 `/_matrix/client/unstable/`, which is served only until 3.0. Register the \
+				 `callback_url` shown here as a redirect URI at the provider, then set it in the \
+				 configuration and restart."
+			);
+		});
+
+	config
+		.identity_provider
+		.values()
+		.filter(|provider| config.uses_registered_callback(provider))
+		.for_each(|provider| {
+			warn!(
+				provider = provider.id(),
+				"This identity provider has no `callback_url` and `well_known.client` is unset, \
+				 so the provider returns users to the redirect URI it has registered, which can \
+				 only be the legacy path under `/_matrix/client/unstable/`. That path is served \
+				 only until 3.0. Register `<server>/_tuwunel/sso/callback/<client_id>` at the \
+				 provider, then set `callback_url` to it and restart."
+			);
+		});
+
 	Ok(())
 }
 
@@ -1130,6 +1228,44 @@ fn check_well_known_support_contact_validity(config: &Config) -> Result {
 	}
 
 	Ok(())
+}
+
+fn check_well_known_rtc_transports(config: &Config) -> Result {
+	let transports = config.rtc_transports()?;
+
+	// MSC4143 requires each type to follow the Common Namespaced Identifier Grammar.
+	let invalid = transports
+		.iter()
+		.map(RtcTransport::transport_type)
+		.find(|transport_type| !is_namespaced_id(transport_type));
+
+	if let Some(transport_type) = invalid {
+		return Err!(Config(
+			"well_known.rtc_transports",
+			"Transport type {transport_type:?} must be 1 to 255 characters from [a-z0-9._-], \
+			 starting with a lowercase letter."
+		));
+	}
+
+	warn_misdirecting_transports(config, &transports);
+
+	Ok(())
+}
+
+fn warn_misdirecting_transports(config: &Config, transports: &[RtcTransport]) {
+	transports
+		.iter()
+		.filter(|transport| config.livekit.misdirects(transport))
+		.for_each(|transport| {
+			warn!(
+				?transport,
+				"well_known.rtc_transports lists a LiveKit transport for another SFU with no \
+				 livekit_service_url. Clients that pick it ask this server for a token, and \
+				 native LiveKit issues tokens for livekit.url alone, so their calls fail. Point \
+				 the entry at livekit.url, give it the livekit_service_url of the service that \
+				 issues its tokens, or remove it."
+			);
+		});
 }
 
 fn check_email(config: &Config) -> Result {

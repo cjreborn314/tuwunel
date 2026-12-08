@@ -1,4 +1,5 @@
 use std::{
+	borrow::Cow,
 	future::Ready,
 	panic::{AssertUnwindSafe, catch_unwind},
 	pin::Pin,
@@ -15,6 +16,7 @@ use futures::{
 	future::{OptionFuture, ready, try_join},
 };
 use itertools::Itertools;
+use serde_json::value::RawValue as RawJsonValue;
 use tokio::{spawn, sync::Barrier};
 use url::Url;
 
@@ -24,7 +26,9 @@ use crate::{
 		IterStream, MutexMap, budget,
 		debug::str_truncated,
 		future::OptionFutureExt,
+		html::{escape, escape_template_value},
 		increment,
+		json::is_empty_object,
 		math::usize_from_f64,
 		set::{
 			difference_sorted_stream2, intersection, intersection_sorted,
@@ -602,4 +606,21 @@ async fn try_unzip_partial_keeps_every_pair_and_error() {
 	assert_eq!(numbers, [1, 2]);
 	assert_eq!(letters, ['a', 'b']);
 	assert!(matches!(errors.as_slice(), [Error::Arithmetic(_)]));
+}
+
+#[test]
+fn is_empty_object_holds_only_for_an_object_without_members() {
+	let raw = |json: &str| RawJsonValue::from_string(json.to_owned()).expect("valid JSON");
+	let empty = ["{}", "{ }", "{\n\t}"].map(raw);
+	let filled = [r#"{"a":1}"#, r#"{ "": {} }"#, "[]", r#""{}""#, "null"].map(raw);
+
+	assert!(empty.iter().all(|json| is_empty_object(json)));
+	assert!(filled.iter().all(|json| !is_empty_object(json)));
+}
+
+#[test]
+fn template_values_cannot_carry_a_placeholder() {
+	assert_eq!(escape_template_value("<b>{tok}</b>"), "&lt;b&gt;&#123;tok&#125;&lt;/b&gt;");
+	assert_eq!(escape(r#"&amp;<>"'`{}"#), "&amp;amp;&lt;&gt;&quot;&#x27;&#x60;{}");
+	assert!(matches!(escape_template_value("plain"), Cow::Borrowed("plain")));
 }

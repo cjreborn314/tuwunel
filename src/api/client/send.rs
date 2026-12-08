@@ -23,7 +23,7 @@ use tuwunel_service::{
 
 use crate::{
 	Ruma,
-	utils::{is_self_redaction, txnid_event_id, txnid_unsigned},
+	utils::{is_self_redaction, requested_sticky, txnid_event_id, txnid_unsigned},
 };
 
 #[derive(Deserialize)]
@@ -51,6 +51,7 @@ pub(crate) async fn send_message_event_route(
 	let redacts_id =
 		check_send_policy(&services, sender_user, &body.event_type, &body.body.body).await?;
 
+	let send_lock = services.timeline.lock_send(&body.room_id).await;
 	let state_lock = services.state.mutex.lock(&body.room_id).await;
 	let event_type = body.event_type.to_cow_str();
 	let txn = RoomTxn {
@@ -75,6 +76,7 @@ pub(crate) async fn send_message_event_route(
 		return Ok(existing_txnid);
 	}
 
+	let sticky = requested_sticky(body.sticky_duration_ms)?;
 	let content = from_str(body.body.body.json().get())
 		.map_err(|e| err!(Request(BadJson("Invalid JSON body: {e}"))))?;
 
@@ -84,12 +86,13 @@ pub(crate) async fn send_message_event_route(
 		unsigned: txnid_unsigned(&body.txn_id).into(),
 		timestamp: appservice_info.and(body.timestamp),
 		redacts: redacts_id,
+		sticky,
 		..Default::default()
 	};
 
 	let event_id = services
 		.timeline
-		.build_and_append_pdu(pdu, sender_user, &body.room_id, &state_lock)
+		.build_and_append_message(pdu, sender_user, &body.room_id, state_lock, &send_lock)
 		.await?;
 
 	services.transaction_ids.add_room_txnid(
@@ -98,7 +101,7 @@ pub(crate) async fn send_message_event_route(
 		event_id.as_bytes(),
 	);
 
-	drop(state_lock);
+	drop(send_lock);
 
 	Ok(SendMessageResponse { event_id })
 }
@@ -247,8 +250,8 @@ async fn check_duplicate_reaction(
 	Err!(Request(DuplicateAnnotation("Duplicate reactions are not allowed.")))
 }
 
-// MSC3440/Matrix 1.4: a thread may only target an event which itself carries
-// no rel_type; the spec assigns this rejection 400 M_UNKNOWN.
+// MSC3440/Matrix 1.4: a thread may not target an event whose `m.relates_to`
+// names a rel_type or cannot be read; the spec assigns this 400 M_UNKNOWN.
 async fn check_nested_thread(
 	services: &Services,
 	body: &Raw<AnyMessageLikeEventContent>,
@@ -263,11 +266,7 @@ async fn check_nested_thread(
 		return Ok(());
 	};
 
-	let nested = root
-		.get_content()
-		.is_ok_and(|content: ExtractRelatesTo| content.relates_to.rel_type().is_some());
-
-	if !nested {
+	if !root.is_relation_child() {
 		return Ok(());
 	}
 

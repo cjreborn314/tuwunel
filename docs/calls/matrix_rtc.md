@@ -1,29 +1,23 @@
 # MatrixRTC/Element Call Setup
 
-MatrixRTC is the modern Matrix calling framework used by Element Call and
-other recent clients. The media itself is carried by a Selective Forwarding
-Unit (SFU); Tuwunel does not embed an SFU, so an external one is required.
-[Livekit](https://github.com/livekit/livekit) is the SFU implementation
-supported here, paired with the
-[lk-jwt-service](https://github.com/element-hq/lk-jwt-service) which issues
-the access tokens clients use to join Livekit rooms.
+Element Call and other MatrixRTC clients need a separate server to forward
+audio and video between callers. This server is called a selective
+forwarding unit (SFU). This setup uses [Livekit](https://github.com/livekit/livekit)
+as the SFU and [lk-jwt-service](https://github.com/element-hq/lk-jwt-service)
+to issue the access tokens callers need to join a Livekit room. If you
+want Tuwunel to issue the tokens, check which clients support
+[native mode](#native-mode) before you start.
 
-This guide shows you how to deploy MatrixRTC/Element Call using Docker and
-Docker Compose, as Livekit only provides prebuilt Docker images. It is
-possible to run Livekit using their installation script, however this method
-is not supported or recommended.
+Use Docker or Docker Compose to run Livekit. Livekit also offers an
+installation script, but we do not support or recommend that method.
 
-> [!NOTE]
-> In the following documentation, `yourdomain.com` is whatever you have set
-> as `server_name` in your `tuwunel.toml`. This needs to be replaced with the
-> actual domain. It is assumed that you will be hosting MatrixRTC at
-> `matrix-rtc.yourdomain.com`. If you wish to host this service at a
-> different subdomain, this needs to be replaced as well.
+Replace `yourdomain.com` throughout with the `server_name` in your
+`tuwunel.toml`. The examples use `matrix-rtc.yourdomain.com` for Livekit.
+If you choose another subdomain, substitute it wherever that address appears.
 
-> [!NOTE]
-> This guide provides example configuration for Caddy, Nginx, and Traefik
-> reverse proxies. Others can be used, but the configuration will need to be
-> adapted.
+You also need a reverse proxy to forward requests to your calling services.
+Section 5 has examples for Caddy, Nginx, and Traefik. If you use another
+proxy, adapt the routing rules for it.
 
 ## 1. Set Up DNS
 
@@ -146,14 +140,25 @@ that address changes; see
 
 ## 3. Configure .well-known
 
-Clients discover MatrixRTC through two surfaces, and Tuwunel serves
-both: the `org.matrix.msc4143.rtc_foci` key in
-`.well-known/matrix/client`, and the client API endpoint
-`GET /_matrix/client/unstable/org.matrix.msc4143/rtc/transports` that
-Element Call and Element X query. That endpoint is answered from
-`tuwunel.toml` alone, never from a `.well-known` file another server
-hosts, so `livekit_url` belongs in your Tuwunel configuration either
-way.
+Set `livekit_url` in your `tuwunel.toml` even when another server
+publishes your `.well-known` file. Tuwunel builds its list of calling
+services, called transports, from its own configuration. It never reads
+that list from a `.well-known` file another server hosts.
+
+Clients discover MatrixRTC through two places that Tuwunel serves:
+
+- The `org.matrix.msc4143.rtc_foci` key in `.well-known/matrix/client`.
+- The client API endpoint `GET /_matrix/client/v1/rtc/transports`, also
+  served at `GET /_matrix/client/unstable/org.matrix.msc4143/rtc/transports`.
+
+`/versions` advertises the stable path as `org.matrix.msc4143.stable`;
+clients that do not look for that flag use the unstable path. Both
+paths return the same list, under `transports` on the stable path and
+`rtc_transports` on the unstable path.
+
+A client such as Element X that gets an empty transport list from the
+endpoint does not go on to read `.well-known`, which is why the
+transport belongs in `tuwunel.toml`.
 
 ### 3.1. .well-known served by Tuwunel
 
@@ -167,7 +172,7 @@ Otherwise follow Step 3.2.*
 livekit_url = "https://matrix-rtc.yourdomain.com"
 ```
 
-3. Ensure that you have `[global.well_known]` uncommented above this line.
+3. Check that `[global.well_known]` is uncommented above this line.
    `.well-known` will not be served correctly otherwise.
 
 ### 3.2. .well-known served independently
@@ -441,16 +446,15 @@ Element Call should now be working.
 
 ### Delayed events
 
-Tuwunel supports delayed events with no setup.
+When someone joins a call, Element Call schedules a
+[delayed event](https://github.com/matrix-org/matrix-spec-proposals/pull/4140)
+on the server to remove them from the call. The client postpones the event
+while it stays connected. If the client crashes or loses its connection,
+the event takes effect and the caller drops off the participant list.
+The client can also ask lk-jwt-service, or Tuwunel in
+[native mode](#native-mode), to postpone and send the event on its behalf.
 
-Element Call relies on
-[delayed events](https://github.com/matrix-org/matrix-spec-proposals/pull/4140)
-to remove callers who disappear. When someone joins a call, their client
-schedules their leave on the server and keeps postponing it while the call
-runs. If the client crashes or loses its connection, the postponing stops and
-the server sends the leave, so the caller drops out of the call instead of
-lingering in it. lk-jwt-service can postpone and send that leave on a caller's
-behalf.
+Delayed events work with Tuwunel's default settings.
 
 The limits are in the `[global.rooms.delayed_events]` section of your
 `tuwunel.toml` configuration file.
@@ -462,6 +466,329 @@ The limits are in the `[global.rooms.delayed_events]` section of your
 
 Setting either to `0` disables delayed events and stops advertising them to
 clients, so callers who drop out stay listed in the call.
+
+If anyone uses Element Call `0.28.1` or `0.28.2` in native mode, keep
+`max_delay_s` at `3600` or more. This also applies to Element X releases
+that include those versions. These clients schedule the leave an hour
+ahead. With a lower limit, Tuwunel refuses the leave request and the
+caller joins without a scheduled leave.
+
+Element Call `0.29` and later shorten the delay to fit a lower
+`max_delay_s`. Tuwunel can take over a scheduled leave only if its
+delay is at least 60 seconds.
+
+### Sticky events
+
+Tuwunel supports sticky events with no setup.
+
+In its Matrix 2.0 mode, Element Call keeps call membership in
+[sticky events](https://github.com/matrix-org/matrix-spec-proposals/pull/4354)
+rather than in room state.
+
+For up to an hour after each event is sent, Tuwunel makes it available to
+clients catching up after a gap and to members who join the room later.
+It also sends unexpired sticky events from local users to servers as they
+join the room.
+
+Clients renew their membership while a call runs, and the delayed leave
+described above ends it when a client disappears.
+
+### Native mode
+
+Use native mode if you want Tuwunel to issue Livekit tokens. Check which
+clients your callers use before you remove lk-jwt-service. Only clients
+that can ask their Matrix homeserver for a token can use native mode.
+
+| Client | In native mode |
+| --- | --- |
+| Element Call `0.29` and later (from `0.29.0-rc.1`) | Uses the `m.livekit` transport Tuwunel advertises. |
+| Element Call `0.28.1` and `0.28.2`, and Element X `26.11.0` and later in its built-in Element Call | Needs the `livekit` entry from step 2 below. Element X `26.11` releases embed Element Call `0.28.2`. |
+| Element Call `0.28.0` and earlier, Element X before `26.11.0`, and the experimental native calls of Element X for iOS | Cannot use native mode. Element Call and older Element X releases need lk-jwt-service. |
+
+Tuwunel creates each call's Livekit room and gives a token only to a user
+joined to the call's Matrix room. It answers token requests from other
+Matrix servers for their users, and asks other servers for tokens for yours.
+
+Tuwunel records which call participant each token admits. When someone
+leaves a Matrix room or is banned from it, Tuwunel uses those records
+to remove them from calls they joined in that room with its tokens.
+When Livekit tells Tuwunel that a participant has joined a call (step 3),
+Tuwunel uses its records to check whether that caller still belongs to
+the Matrix room. Tuwunel discards the records after about seven days, or
+sooner if a flood of token requests fills the space for them. If the
+record for either check is gone, the participant can stay in the call.
+Tuwunel asks Livekit to remove a participant only once. If Livekit cannot
+be reached at that moment, Tuwunel logs the failure and the participant
+can stay in the call.
+
+If you also need lk-jwt-service for older clients, read
+[Running both token services](#running-both-token-services) before you start.
+
+Default builds include the `livekit` feature. If your build omits it,
+Tuwunel refuses to start with any of the three `[global.livekit]`
+settings set. Leave that section unset to use lk-jwt-service alone.
+
+To run native mode alone, follow sections 1 through 6 with these changes.
+
+1. Skip the `matrix-rtc-jwt` container in step 2.1 (Docker Compose) or
+   step 6.2 (plain Docker). In section 5, forward every request for
+   `matrix-rtc.yourdomain.com` to Livekit.
+2. Skip section 3. In `tuwunel.toml`, add the settings below. Use your
+   Livekit subdomain in both URLs. Replace `MRTCKEY` and `MRTCSECRET`
+   with the key and secret from `livekit.yaml`. Leave any user name or
+   password out of the `[global.livekit]` `url`. Tuwunel refuses to
+   start if that address contains either.
+
+   ```toml
+   [global.livekit]
+   url = "wss://matrix-rtc.yourdomain.com"
+   api_key = "MRTCKEY"
+   api_secret = "MRTCSECRET"
+
+   [[global.well_known.rtc_transports]]
+   type = "livekit"
+   url = "wss://matrix-rtc.yourdomain.com"
+   ```
+
+   Tuwunel sends clients the WebSocket `url` as written. Clients use it
+   to connect to Livekit. Tuwunel also needs to reach the same address
+   over HTTPS, here `https://matrix-rtc.yourdomain.com`.
+
+   Tuwunel advertises the address as an `m.livekit` transport (calling
+   service) on its `rtc/transports` endpoint and in the `.well-known` file
+   it serves. The extra `livekit` entry is for clients that recognize only
+   that type. Its `url` must exactly match the one in `[global.livekit]`.
+   If you serve `.well-known` yourself, omit the `org.matrix.msc4143.rtc_foci`
+   key from step 3.2. Current clients read Tuwunel's endpoint.
+
+   Check your existing `rtc_transports` entries. Remove any `m.livekit` or
+   `livekit` entry that points to another `url` and has no
+   `livekit_service_url`. Clients that choose it get a `400` error when
+   they ask Tuwunel for a token, and the call fails. Tuwunel warns about
+   these entries at startup and on reload. You can also remove an
+   `m.livekit` entry that repeats Tuwunel's own address.
+
+3. Configure the webhook so Livekit tells Tuwunel when a caller joins or
+   leaves. Add the following to `livekit.yaml` in your MatrixRTC directory.
+   Replace `MRTCKEY` with the same key as in step 2. Use a URL where
+   Livekit can reach Tuwunel.
+
+   ```yaml
+   webhook:
+     api_key: MRTCKEY
+     urls:
+       - https://matrix.yourdomain.com/_tuwunel/livekit/webhook
+   ```
+
+   If Livekit uses host networking and both services run on the same host,
+   you can use `http://127.0.0.1:8008/_tuwunel/livekit/webhook`. If the
+   URL goes through a reverse proxy, it must forward `/_tuwunel/` to
+   Tuwunel.
+
+   > [!WARNING]
+   > Without the webhook, someone who leaves a Matrix room or is banned
+   > can use an earlier token to rejoin its call for up to an hour.
+   > Tuwunel also waits until its next check with Livekit before sending
+   > a leave on a caller's behalf.
+
+4. Restart Livekit and Tuwunel. Tuwunel refuses a configuration reload
+   that changes `[global.livekit]`. Run the
+   [transport check](#clients-report-that-the-server-has-no-matrixrtc-transport)
+   and look for an `m.livekit` entry with your `url` in `transports`.
+
+If an [application service](#application-service-mode) claims `rtc/livekit`,
+turning on native mode directs its token and delegated leave requests to
+Tuwunel. The startup warning names the affected registration.
+
+Tuwunel follows only the Livekit server its `url` names. If you move
+native mode to another Livekit server, let the calls on the old one end
+before you shut it down. Tuwunel no longer removes departed users from
+those calls, and a caller's delegated leave there is sent only when its
+own delay runs out.
+
+#### Running both token services
+
+Older clients need lk-jwt-service to join. If you run it alongside
+native mode on the same Livekit server, use lk-jwt-service `v0.10.0`
+or later. Earlier versions use a different name for the same call and
+put callers in separate Livekit rooms. Even with a compatible version,
+older clients receive no audio or video from callers in native mode,
+whose clients announce a transport the older clients do not read.
+
+Follow sections 1 through 6 in full, including the lk-jwt-service
+container and its proxy routes. Keep the `livekit_url` setting and
+discovery configuration from section 3. Add the TOML settings shown in
+native mode step 2, then follow steps 3 and 4 to configure the webhook,
+restart both servers, and check the result.
+
+Tuwunel lists custom `rtc_transports` entries first,
+then its own `m.livekit` transport, then `livekit_url`. Newer clients
+can still use native mode.
+
+### Application service mode
+
+Use [application services](../appservices.md) if you want lk-jwt-service
+to check room membership before issuing call tokens.
+
+The setup above runs lk-jwt-service in its standalone mode, which
+lk-jwt-service has deprecated. Standalone mode never checks room membership.
+Any user of a full-access homeserver gets a token for any room. In
+application service mode, with Tuwunel as its only full-access homeserver,
+lk-jwt-service asks Tuwunel whether each caller is joined to the call's room
+before it issues a token, using
+[MSC4502](https://github.com/matrix-org/matrix-spec-proposals/pull/4502).
+This works for callers from other servers too, as long as Tuwunel is in the
+room.
+
+The registration below also lets clients and other Matrix servers reach
+lk-jwt-service through Tuwunel, using
+[MSC4512](https://github.com/matrix-org/matrix-spec-proposals/pull/4512).
+Tuwunel authenticates requests to
+`/_matrix/client/v1/rtc/livekit/...` and
+`/_matrix/federation/v1/rtc/livekit/...` and forwards them to
+lk-jwt-service.
+
+Communication between Matrix servers is called federation. Other
+homeservers can reach your lk-jwt-service over federation without a
+public lk-jwt-service URL. In turn,
+lk-jwt-service can have Tuwunel sign and send federation requests under
+that prefix, to get your users a token from another server's
+lk-jwt-service.
+
+> [!WARNING]
+> Keep the tokens secret. The `.*` users namespace in this registration
+> lets whoever holds `ASTOKEN` act as any local user. The scope lets them
+> ask about any user or server in any room Tuwunel is in. The proxy prefix
+> lets them send federation requests as your server under
+> `/_matrix/federation/<version>/rtc/livekit`.
+
+1. Generate two more random strings, `ASTOKEN` and `HSTOKEN`, e.g. with
+   `pwgen -s -1 64` for each.
+2. Create a directory for registration files, e.g.
+   `mkdir -p /etc/tuwunel/appservices`, and write the following to
+   `/etc/tuwunel/appservices/lk-jwt-service.yaml`, replacing `ASTOKEN` and
+   `HSTOKEN`:
+
+```yaml
+id: lk-jwt-service
+url: null # lk-jwt-service needs no events
+as_token: ASTOKEN
+hs_token: HSTOKEN
+sender_localpart: _lk_jwt_service
+namespaces:
+  users:
+    - exclusive: false
+      regex: ".*"
+io.element.msc4502.scopes:
+  - "urn:matrix:client:io.element.msc4502:rooms:is_joined"
+io.element.msc4512.proxy_prefix: "rtc/livekit"
+io.element.msc4512.proxy_url: "http://127.0.0.1:8081" # lk-jwt-service, as Tuwunel reaches it
+```
+
+The namespace is not exclusive, so it reserves no user names. Tuwunel
+queues no events for a registration whose `url` is `null`.
+
+Set `proxy_url` to an address Tuwunel can use to reach lk-jwt-service.
+Use the port `compose.yaml` publishes when Tuwunel runs on the same
+host. When both containers share a Docker network, use
+`http://matrix-rtc-jwt:8081`.
+
+Only one registration may claim `rtc/livekit`. Tuwunel logs an invalid or
+already claimed prefix at startup and loads the registration without it.
+
+> [!WARNING]
+> An invalid registration file, for example one reusing another
+> registration's `as_token`, stops appservice loading at startup. Tuwunel
+> logs the error. That registration and any loaded after it stay unavailable
+> until you fix the file and restart Tuwunel.
+
+3. Point `appservice_dir` at that directory in the `[global]` section of
+   `tuwunel.toml` and restart Tuwunel:
+
+```toml
+appservice_dir = "/etc/tuwunel/appservices"
+```
+
+Tuwunel loads every `.yaml` and `.yml` file in the directory at each
+start, so keep other files out of it. Because it reads the file again at
+every start, a registration key a later release learns takes effect without
+registering again; a registration made with `!admin appservices register`
+instead is stored as the running release understood it, and must be
+registered again to pick up such a key. An unknown scope grants no
+permission and is logged as a warning at startup. After restarting, send
+`!admin appservices list` in the admin room. Check that the list includes
+`lk-jwt-service`. If it does not, check Tuwunel's startup logs for a
+registration error.
+
+4. Give lk-jwt-service the same file and name your homeserver. Open
+   `compose.yaml` in your MatrixRTC directory. In the `matrix-rtc-jwt`
+   service, add these settings to `environment`:
+
+```yaml
+      - LIVEKIT_AS_REGISTRATION_FILE=/etc/lk-jwt-service/registration.yaml
+      - LIVEKIT_HS_SERVER_NAME=yourdomain.com # Your server_name from tuwunel.toml
+```
+
+   Mount the same registration file in `matrix-rtc-jwt`:
+
+```yaml
+    volumes:
+      - /etc/tuwunel/appservices/lk-jwt-service.yaml:/etc/lk-jwt-service/registration.yaml:ro
+```
+
+   With plain Docker, add the same settings as
+   `-e LIVEKIT_AS_REGISTRATION_FILE="/etc/lk-jwt-service/registration.yaml"`,
+   `-e LIVEKIT_HS_SERVER_NAME="yourdomain.com"` and
+   `-v /etc/tuwunel/appservices/lk-jwt-service.yaml:/etc/lk-jwt-service/registration.yaml:ro`.
+
+> [!WARNING]
+> Keep `LIVEKIT_FULL_ACCESS_HOMESERVERS` set to `yourdomain.com` alone.
+> lk-jwt-service's own endpoints (`/sfu/get`, `/get_token` and
+> `/delegate_delayed_leave`) check room membership only while that list
+> names exactly the server in `LIVEKIT_HS_SERVER_NAME`. lk-jwt-service logs
+> a warning at startup when the list does not match.
+>
+> For [call tokens requested through Tuwunel](#call-tokens-through-tuwunel),
+> room membership is checked regardless of this list.
+
+5. lk-jwt-service finds Tuwunel through
+   `https://yourdomain.com/.well-known/matrix/client`, set up in section 3
+   above. If the container cannot reach that address, give it Tuwunel's
+   client API address directly, e.g.
+   `LIVEKIT_CS_API_URL_OVERRIDES=yourdomain.com=http://tuwunel:8008`.
+6. Recreate the lk-jwt-service container. With Docker Compose, run
+   `docker compose up -d` from your MatrixRTC directory.
+
+#### Call tokens through Tuwunel
+
+To have Element Call request its call token through Tuwunel, add both
+entries below to the `[global.well_known]` section of `tuwunel.toml`.
+Replace `matrix-rtc.yourdomain.com` with your MatrixRTC domain. Use only `url`
+for the address in each entry. Adding `livekit_service_url` to the
+`livekit` entry would send Element Call `0.28.1` and `0.28.2` directly
+to lk-jwt-service.
+
+```toml
+[[global.well_known.rtc_transports]]
+type = "m.livekit"
+url = "wss://matrix-rtc.yourdomain.com"
+
+[[global.well_known.rtc_transports]]
+type = "livekit"
+url = "wss://matrix-rtc.yourdomain.com"
+```
+
+Keep `livekit_url` from section 3 for older clients. Tuwunel lists the
+`livekit` transport it generates from that setting after the two entries
+above. The client's Element Call version determines which entry it uses.
+
+| Element Call version | Transport it uses |
+|---|---|
+| `0.29` and later | The first `m.livekit` entry. |
+| `0.28.1` and `0.28.2` | The first `livekit` entry. If the list has none, the client falls back to the `livekit_service_url` in its own `config.json` when one is set, and otherwise reports that the homeserver advertises no MatrixRTC transport. |
+| `0.28.0` and earlier | A `livekit` entry with a `livekit_service_url`. The entry from `livekit_url` sends these clients directly to lk-jwt-service. |
+
+For call checks and container logs, see [Troubleshooting](#troubleshooting).
 
 ### External TURN Integration
 
@@ -706,23 +1033,30 @@ again once the script has restarted Livekit.
 
 ### Clients report that the server has no MatrixRTC transport
 
-Element X and Element Call read the server's transports from
-`GET /_matrix/client/unstable/org.matrix.msc4143/rtc/transports`, which
-Tuwunel builds from `livekit_url` and
-`[[global.well_known.rtc_transports]]` in `tuwunel.toml`. With neither
-set, the endpoint answers with an empty list and those clients report
-that no transport is available, even when `.well-known/matrix/client`
-carries a correct `org.matrix.msc4143.rtc_foci` key. This is the usual
-cause when something other than Tuwunel serves your `.well-known`.
+Element X and Element Call read the server's transports from the
+`rtc/transports` endpoint (step 3). Tuwunel builds the list from
+`[[global.well_known.rtc_transports]]`, `[global.livekit]` and
+`livekit_url` in `tuwunel.toml`, in that order.
 
-Check it directly (no access token is needed as of v1.8.2):
+With none of them set, the endpoint answers with an empty list and those
+clients report that no transport is available, even when
+`.well-known/matrix/client` carries a correct
+`org.matrix.msc4143.rtc_foci` key. This is the usual cause when
+something other than Tuwunel serves your `.well-known`.
+
+Check the endpoint directly with a valid access token from an account
+on your server. Guest accounts work too. Replace `$TOKEN` below with
+your access token. A request without a token returns `M_MISSING_TOKEN`.
 
 ```bash
-curl -s https://matrix.yourdomain.com/_matrix/client/unstable/org.matrix.msc4143/rtc/transports
+curl -s -H "Authorization: Bearer $TOKEN" https://matrix.yourdomain.com/_matrix/client/v1/rtc/transports
 ```
 
-An empty `rtc_transports` array means `livekit_url` is unset. Add it per
-step 3.1 and restart Tuwunel.
+If `transports` is empty, set `livekit_url` as in step 3.1 for
+lk-jwt-service, or configure `[global.livekit]` for
+[native mode](#native-mode). Restart Tuwunel and run the command again.
+For lk-jwt-service, look for your `livekit_service_url` in `transports`.
+For native mode, look for `m.livekit` with your Livekit `url`.
 
 ### Element X fails every call with `OPEN_ID_ERROR`
 
@@ -739,10 +1073,12 @@ wrong address (often the homeserver itself) while a separately served
 `rtc/transports` endpoint first and read `.well-known` only when the
 server does not implement it, so Tuwunel's answer wins. When Tuwunel
 serves `.well-known` itself, both come from the same settings and
-cannot disagree, so this applies to step 3.2 setups. Compare the two:
+cannot disagree, so this applies to step 3.2 setups. Compare the two.
+Replace `$TOKEN` with a valid access token from an account on your
+server, as in the check above.
 
 ```bash
-curl -s https://matrix.yourdomain.com/_matrix/client/unstable/org.matrix.msc4143/rtc/transports
+curl -s -H "Authorization: Bearer $TOKEN" https://matrix.yourdomain.com/_matrix/client/v1/rtc/transports
 curl -s https://yourdomain.com/.well-known/matrix/client
 ```
 

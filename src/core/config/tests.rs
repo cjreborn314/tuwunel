@@ -2,6 +2,8 @@
 
 mod baseline;
 mod hierarchy;
+mod livekit;
+mod sso_callback;
 
 use std::{
 	cell::RefCell,
@@ -30,6 +32,7 @@ use crate::{
 		media::UrlPreview,
 		proxy::{ProxySnapshot, parse_environment_proxy_url},
 		regenerate::schema,
+		rooms::PolicyServer,
 	},
 	matrix::MAX_PREV_EVENTS,
 	utils::hash::{password, verify_password},
@@ -154,6 +157,25 @@ fn admin_escape_commands_default_to_off() {
 
 fn default_config() -> Config {
 	config_from_toml("[global]\n").expect("default config should parse")
+}
+
+#[test]
+fn policy_servers_default_to_the_specified_behaviour() {
+	let empty = config_from_toml("[global]\n[global.rooms.policy_server]\n")
+		.expect("an empty policy server section should parse");
+
+	let sections = [
+		default_config().rooms.policy_server,
+		empty.rooms.policy_server,
+		PolicyServer::default(),
+	];
+
+	for section in sections {
+		assert!(section.enable, "{section:?}");
+		assert!(section.advisory_room_versions, "{section:?}");
+		assert!(!section.fail_open, "{section:?}");
+		assert_eq!(section.request_timeout, 30, "{section:?}");
+	}
 }
 
 #[test]
@@ -947,6 +969,49 @@ fn thread_latest_reply_search_limit_is_positive_and_reloadable() {
 }
 
 #[test]
+fn thread_summary_search_limit_is_positive_and_reloadable() {
+	let default = default_config();
+
+	let limit = default
+		.rooms
+		.relations
+		.thread_summary_search_limit;
+
+	assert_eq!(limit, 1024);
+
+	let empty = config_from_toml("[global.rooms.relations]\n").unwrap();
+
+	assert_eq!(empty.rooms.relations.thread_summary_search_limit, 1024);
+
+	let changed =
+		config_from_toml("[global.rooms.relations]\nthread_summary_search_limit = 3\n").unwrap();
+
+	assert_eq!(
+		changed
+			.rooms
+			.relations
+			.thread_summary_search_limit,
+		3
+	);
+
+	check(&changed).expect("a positive search limit should load");
+	reload(&default, &changed).expect("a positive search limit should reload");
+
+	let zero =
+		config_from_toml("[global.rooms.relations]\nthread_summary_search_limit = 0\n").unwrap();
+
+	let error = check(&zero).expect_err("zero must not disable the search limit");
+
+	assert!(
+		error
+			.to_string()
+			.contains("rooms.relations.thread_summary_search_limit")
+	);
+
+	assert!(reload(&default, &zero).is_err());
+}
+
+#[test]
 fn inverted_bounds_are_refused_at_startup_and_reload() {
 	let default = default_config();
 	let hierarchy = |min: u64, max: u64| {
@@ -1182,6 +1247,40 @@ fn pgp_key_rejects_raw_material_and_bare_fingerprints() {
 
 	let err = check_support_pgp_key("openpgp4fpr:nothex").unwrap_err();
 	assert!(err.to_string().contains("hex fingerprint"), "{err}");
+}
+
+#[test]
+fn rtc_transports_accept_a_livekit_entry() {
+	check_rtc_transport(
+		r#"{ type = "livekit", livekit_service_url = "https://lk.example.org" }"#,
+	)
+	.expect("a livekit transport should be accepted");
+}
+
+fn check_rtc_transport(entry: &str) -> Result {
+	let toml = format!("[global.well_known]\nrtc_transports = [{entry}]\n");
+
+	check_toml(&toml).0
+}
+
+#[test]
+fn rtc_transports_refuse_malformed_entries() {
+	let err = check_rtc_transport(r#""livekit""#).unwrap_err();
+
+	assert!(err.to_string().contains("not a valid object"), "{err}");
+
+	let err =
+		check_rtc_transport(r#"{ livekit_service_url = "https://lk.example.org" }"#).unwrap_err();
+
+	assert!(
+		err.to_string()
+			.contains("`type` is not a valid string"),
+		"{err}"
+	);
+
+	let err = check_rtc_transport(r#"{ type = "BadType" }"#).unwrap_err();
+
+	assert!(err.to_string().contains(r#""BadType""#), "{err}");
 }
 
 #[test]

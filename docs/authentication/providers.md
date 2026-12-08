@@ -52,9 +52,36 @@ please refer to the section on [environment variables](#configuring-via-environm
 
 ### Callback
 
-| Field | Description |
-|---|---|
-| `callback_url` | The callback URL registered with the provider when you created the OAuth application. Must be exactly: `https://<your-matrix-server>/_matrix/client/unstable/login/sso/callback/<client_id>` |
+The callback URL is where the provider returns the browser after sign-in.
+
+> [!WARNING]
+> If `callback_url` is unset and `well_known.client` is set, Tuwunel derives
+> the new URL from `well_known.client`, and nothing warns at startup. Before
+> upgrading, register the new URL with the provider (most providers accept
+> several), or set `callback_url` to the old URL. Otherwise sign-in through
+> that provider fails on the provider's page.
+
+> [!IMPORTANT]
+> Changes to `callback_url` require a Tuwunel restart. Reloading the
+> configuration does not apply them.
+
+1. Your reverse proxy must forward `/_tuwunel/` to Tuwunel.
+2. Register `https://<your-matrix-server>/_tuwunel/sso/callback/<client_id>`
+   as the callback URL in the provider's OAuth application settings. Replace
+   `<your-matrix-server>` with your Matrix server's public hostname and
+   `<client_id>` with this provider's configured `client_id`.
+3. Set `callback_url` in the provider's `[[global.identity_provider]]` table
+   to exactly the same URL, then restart Tuwunel.
+
+The legacy path `/_matrix/client/unstable/login/sso/callback/<client_id>`
+keeps working until `3.0` in either of these cases:
+
+- `callback_url` names the legacy path.
+- Neither `callback_url` nor `well_known.client` is set. The provider returns
+  users to the URL registered with it.
+
+Tuwunel logs a warning at startup in both cases. Follow the steps above to
+switch to the new URL.
 
 ### Login behavior
 
@@ -76,18 +103,26 @@ provider recorded for their device. If the device has no recorded provider
 and the account is an SSO account on a server with exactly one provider,
 Tuwunel uses that provider.
 
-If neither case applies, Tuwunel chooses from the account's linked providers
-that are still configured on the server. It uses the default provider if the
-account is linked to it. If not, it uses the first linked provider in
-configuration order.
+If neither case applies, Tuwunel checks which providers are linked to the
+account. A sign-in creates a link once the provider authenticates the user
+and Tuwunel stores the identity the provider returns. A sign-in still waiting
+at the provider does not create a link.
+
+Tuwunel first looks for links that match a configured provider's `client_id`.
+Some older links identify the provider by `brand`. Tuwunel considers those
+links only if it finds no `client_id` match, and a brand matches only if
+exactly one configured provider uses it.
+
+If the default provider is among the matches, Tuwunel uses it. Otherwise,
+it uses the first matching provider in configuration order.
 
 ### User ID mapping
 
 | Field | Default | Description |
 |---|---|---|
-| `userid_claims` | all | Claims used to compute the Matrix localpart for new registrations. When empty, Tuwunel avoids generated IDs where possible. The special value `"unique"` forces generated IDs exclusively. The claim `"sub"` takes precedence over all others when listed. |
-| `trusted` | `false` | Inverts user matching: instead of registering a new account when claims conflict with existing users, Tuwunel finds the first matching user and grants access to it. **Only set this for providers you self-host and fully control. Never use with public providers (GitHub, GitLab, Google, etc.); it enables account takeover.** For migrated databases, prefer durable bulk adoption or individual association to temporarily enabling this option. A trusted provider's `email` claim is also bound to a new account when it sends no `email_verified` claim. |
-| `unique_id_fallbacks` | `true` | When no claim maps cleanly to an available username, generate a unique random localpart as a fallback. Set to `false` on private servers where random usernames are undesirable — a misconfiguration will produce an error instead. |
+| `userid_claims` | all | Claims Tuwunel may use to compute the Matrix localpart. It tries them in a [fixed order](#how-tuwunel-derives-matrix-user-ids-from-claims), whatever their order in this list. When empty, Tuwunel avoids generated IDs where possible. The special value `"unique"` forces generated IDs exclusively. The claim `"sub"` takes precedence over all others when listed. |
+| `trusted` | `false` | Lets a claim name an existing account: where Tuwunel otherwise skips a claim naming an existing user, a trusted provider grants access to that account. Claims are still tried in their fixed order, so an earlier claim naming an available username registers a new account instead. It never matches a username that `registration.forbidden_usernames` matches or that an appservice reserves as its sender user or within its exclusive user namespace. **Only set this for providers you self-host and fully control. Never use with public providers (GitHub, GitLab, Google, etc.); it enables account takeover.** For migrated databases, prefer durable bulk adoption or individual association to temporarily enabling this option. A trusted provider's `email` claim is also bound to a new account when it sends no `email_verified` claim. |
+| `unique_id_fallbacks` | `true` | When no claim is accepted, create the account at a localpart derived from the provider identity, the same one on every sign-in. Set to `false` on private servers where such usernames are undesirable; a misconfiguration then produces an error instead. |
 | `registration` | `true` | Whether this provider can create new Matrix accounts. Set to `false` to restrict the provider to existing users only. |
 
 A new account takes its display name from the `name` claim and its avatar from
@@ -130,13 +165,13 @@ The variable name is built from three parts joined by `__` (double underscore):
 TUWUNEL_IDENTITY_PROVIDER__<index>__<FIELD>
 ```
 
-- **`TUWUNEL_IDENTITY_PROVIDER`** — fixed prefix that maps to the
+- `TUWUNEL_IDENTITY_PROVIDER` is the fixed prefix that maps to the
   `[[global.identity_provider]]` table array.
-- **`<index>`** — an arbitrary string (typically `0`, `1`, `2`, …) that groups
+- `<index>` is an arbitrary string (such as `0`, `1`, `2`) that groups
   variables belonging to the same provider. All variables sharing the same
   index are treated as a single `[[global.identity_provider]]` entry. Indexes
   are sorted lexicographically, so numeric indexes give a predictable order.
-- **`<FIELD>`** — the field name from the tables below, uppercased.
+- `<FIELD>` is the field name from the tables above, uppercased.
 
 Multiple providers are expressed by using different indexes:
 
@@ -145,17 +180,17 @@ Multiple providers are expressed by using different indexes:
 TUWUNEL_IDENTITY_PROVIDER__0__BRAND="github"
 TUWUNEL_IDENTITY_PROVIDER__0__CLIENT_ID="Ov23liYourGitHubClientId"
 TUWUNEL_IDENTITY_PROVIDER__0__CLIENT_SECRET="your_github_secret"
-TUWUNEL_IDENTITY_PROVIDER__0__CALLBACK_URL="https://matrix.example.com/_matrix/client/unstable/login/sso/callback/Ov23liYourGitHubClientId"
+TUWUNEL_IDENTITY_PROVIDER__0__CALLBACK_URL="https://matrix.example.com/_tuwunel/sso/callback/Ov23liYourGitHubClientId"
 
 # Second provider — Google (marked as default)
 TUWUNEL_IDENTITY_PROVIDER__1__BRAND="google"
 TUWUNEL_IDENTITY_PROVIDER__1__CLIENT_ID="123456789-abc.apps.googleusercontent.com"
 TUWUNEL_IDENTITY_PROVIDER__1__CLIENT_SECRET="GOCSPX-your_secret"
-TUWUNEL_IDENTITY_PROVIDER__1__CALLBACK_URL="https://matrix.example.com/_matrix/client/unstable/login/sso/callback/123456789-abc.apps.googleusercontent.com"
+TUWUNEL_IDENTITY_PROVIDER__1__CALLBACK_URL="https://matrix.example.com/_tuwunel/sso/callback/123456789-abc.apps.googleusercontent.com"
 TUWUNEL_IDENTITY_PROVIDER__1__DEFAULT="true"
 ```
 
-Every field listed in the tables below has a matching environment variable. For
+Every field listed in the tables above has a matching environment variable. For
 example, `trusted = true` in TOML becomes
 `TUWUNEL_IDENTITY_PROVIDER__0__TRUSTED="true"`.
 
@@ -168,7 +203,7 @@ example, `trusted = true` in TOML becomes
 brand = "GitHub"
 client_id = "Ov23liYourGitHubClientId"
 client_secret = "your_github_client_secret"
-callback_url = "https://matrix.example.com/_matrix/client/unstable/login/sso/callback/Ov23liYourGitHubClientId"
+callback_url = "https://matrix.example.com/_tuwunel/sso/callback/Ov23liYourGitHubClientId"
 ```
 
 GitHub's `issuer_url` and `base_path` are pre-configured. `client_id` doubles
@@ -181,7 +216,7 @@ as the provider ID in the callback URL.
 brand = "Google"
 client_id = "123456789-abc.apps.googleusercontent.com"
 client_secret = "GOCSPX-your_secret"
-callback_url = "https://matrix.example.com/_matrix/client/unstable/login/sso/callback/123456789-abc.apps.googleusercontent.com"
+callback_url = "https://matrix.example.com/_tuwunel/sso/callback/123456789-abc.apps.googleusercontent.com"
 ```
 
 ### Self-hosted Keycloak
@@ -192,13 +227,15 @@ brand = "Keycloak"
 client_id = "tuwunel"
 client_secret = "your_keycloak_secret"
 issuer_url = "https://sso.example.com/realms/myrealm"
-callback_url = "https://matrix.example.com/_matrix/client/unstable/login/sso/callback/tuwunel"
+callback_url = "https://matrix.example.com/_tuwunel/sso/callback/tuwunel"
 trusted = true
 ```
 
 With `trusted = true`, users whose Keycloak username matches an existing Matrix
-localpart are granted access to that account. Only use `trusted` when you
-control the identity provider.
+localpart are granted access to that account. This does not apply when the
+`registration.forbidden_usernames` setting matches that localpart or an
+appservice reserves it. Only use `trusted` when you control the identity
+provider.
 
 ### Matrix Authentication Service (MAS)
 
@@ -208,7 +245,7 @@ brand = "MAS"
 client_id = "01J44Q10GR4AMTFZEEF936DTCM"
 client_secret = "<client_secret>"
 issuer_url = "https://auth.example.com"
-callback_url = "https://matrix.example.com/_matrix/client/unstable/login/sso/callback/01J44Q10GR4AMTFZEEF936DTCM"
+callback_url = "https://matrix.example.com/_tuwunel/sso/callback/01J44Q10GR4AMTFZEEF936DTCM"
 ```
 
 MAS attaches as an upstream provider; Tuwunel remains its own next-generation
@@ -232,7 +269,9 @@ Marking the provider as trusted then inverts Tuwunel's normal logic: instead
 of registering a new account when it finds no existing match, it looks for an
 existing Matrix account whose localpart equals the `sub` value and grants
 access to it. The result is that logging in through the provider seamlessly
-picks up the user's existing account:
+picks up the user's existing account. A localpart an appservice reserves is
+never matched this way, though an identity already linked to such an account
+still signs in to it:
 
 ```toml
 [[global.identity_provider]]
@@ -305,24 +344,35 @@ it is typically an opaque identifier rather than a human-readable name. It is
 only consulted when explicitly listed in `userid_claims`, where it always
 takes precedence over every other claim regardless of list order.
 
-If none of these five claims appear in the userinfo response, or if every
-derived candidate is already taken by another account, Tuwunel falls back to
-a randomly generated localpart. This fallback is controlled by
-`unique_id_fallbacks`, which defaults to `true`. On private servers where
-silent random assignment is unacceptable, set it to `false` — Tuwunel will
-return an error instead.
+A candidate is skipped, under a trusted provider too, when it is neither a
+valid localpart nor a user ID on this server, when
+`registration.forbidden_usernames` matches its localpart, or when an
+appservice reserves it: the appservice's own sender user, or any user in its
+exclusive user namespace. Otherwise a candidate naming no account is accepted
+for a new account, and one naming an existing account is accepted only by a
+trusted provider, which grants that account.
+
+When no claim is accepted, Tuwunel falls back to a localpart derived from the
+provider identity, the same one on every sign-in. That last candidate is
+checked like the others: when it is skipped too, or names an account this
+identity cannot claim, the sign-in fails with `M_USER_IN_USE`.
+`unique_id_fallbacks`, which defaults to `true`, controls whether a new account
+may be created at that localpart. On private servers where silent
+identity-derived usernames are unacceptable, set it to `false`, and Tuwunel
+returns an error instead of creating one.
 
 **Make sure user profiles on your identity provider contain at least one of
 the five claims above.** If a profile has none of them, Tuwunel has nothing
-to work with and will resort to the random fallback. The safest choice is to
-ensure `preferred_username` is populated on every account, as it is the
-first claim Tuwunel checks and tends to hold a recognisable, human-readable
-name that also makes a reasonable Matrix localpart.
+to work with and will resort to the identity-derived fallback. The safest
+choice is to ensure `preferred_username` is populated on every account, as it
+is the first claim Tuwunel checks and tends to hold a recognisable,
+human-readable name that also makes a reasonable Matrix localpart.
 
-The `userid_claims` field lets you restrict which claims Tuwunel considers
-and in what order. For example, to use only `preferred_username` and fall
-back to the local part of the email address, and never silently generate a
-random ID:
+The `userid_claims` field lets you restrict which claims Tuwunel considers.
+It still tries them in the order above, whatever their order in the list. For
+example, to use only `preferred_username` and fall
+back to the local part of the email address, and never silently create an
+account at an identity-derived ID:
 
 ```toml
 userid_claims = ["preferred_username", "email"]
@@ -331,7 +381,7 @@ unique_id_fallbacks = false
 
 Listing `"sub"` anywhere in `userid_claims` elevates it to the highest
 priority, overriding all other entries. The special value `"unique"` used
-alone instructs Tuwunel to always generate a unique random localpart and
+alone instructs Tuwunel to always use the identity-derived localpart and
 never attempt to derive one from claims at all.
 
 ### Registration hints for OAuth-aware clients
@@ -420,7 +470,7 @@ These admin room commands help manage OAuth state:
    `/_matrix/client/v3/login/sso/redirect/<client_id>`.
 3. Tuwunel redirects the user to the provider's authorization endpoint.
 4. The provider authenticates the user and redirects back to
-   `/_matrix/client/unstable/login/sso/callback/<client_id>`.
+   `/_tuwunel/sso/callback/<client_id>`.
 5. Tuwunel exchanges the code for tokens, fetches user claims, maps them to a
    Matrix user ID, and issues a login token back to the client. Redirects on
    the configured client origin or the OIDC redirect allowlist continue

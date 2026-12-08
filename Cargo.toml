@@ -33,7 +33,7 @@ license = "Apache-2.0"
 readme = "README.md"
 repository = "https://github.com/matrix-construct/tuwunel"
 rust-version = "1.95.0"
-version = "2.0.0"
+version = "2.1.0"
 
 [workspace.metadata.crane]
 name = "tuwunel"
@@ -372,7 +372,7 @@ features = [
 
 [workspace.dependencies.ruma]
 git = "https://github.com/matrix-construct/ruma"
-rev = "834cbeacbf961926a83968aa16eb56f864985835"
+rev = "bfffcf752801584db43b2b8d883d8b3ac4042454"
 features = [
     "__compat",
     "appservice-api-c",
@@ -387,7 +387,6 @@ features = [
     "ring-compat",
     "unstable-extensible-events",
     "unstable-msc2448",
-    "unstable-msc2666",
     "unstable-msc2815",
     "unstable-msc3026",
     "unstable-msc3202", # encrypted appservice transaction extensions
@@ -411,6 +410,7 @@ features = [
     "unstable-msc4265",
     "unstable-msc4266",
     "unstable-msc4310",
+    "unstable-msc4354", # sticky events
     "unstable-msc4380",
     "unstable-msc4383",
     "unstable-msc4388",
@@ -418,11 +418,14 @@ features = [
     "unstable-msc4439",
     "unstable-msc4446",
     "unstable-msc4466",
+    "unstable-msc4480", # sliding sync sticky events extension
+    "unstable-msc4502", # targeted room member queries
+    "unstable-msc4512", # appservice path proxying and fed_proxy
 ]
 
 [workspace.dependencies.synapse-admin-api]
 git = "https://github.com/matrix-construct/synapse-admin-api"
-rev = "df608b8ae41a6987a5f27402e35c079e28580d9d"
+rev = "8ea103cf3298f0d85b3fade5348f75c0bebe44a4"
 features = ["server"]
 
 [workspace.dependencies.rustls]

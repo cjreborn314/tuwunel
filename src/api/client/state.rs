@@ -28,11 +28,11 @@ use tuwunel_core::{
 };
 use tuwunel_matrix::{
 	Event,
-	pdu::{PduBuilder, PduEvent},
+	pdu::{Content, PduBuilder, PduEvent},
 };
-use tuwunel_service::{Services, profile::check_member_content};
+use tuwunel_service::{Services, membership::RemoteInvite, profile::check_member_content};
 
-use crate::{Ruma, RumaResponse, with_membership};
+use crate::{Ruma, RumaResponse, utils::invite_check, with_membership};
 
 /// # `PUT /_matrix/client/*/rooms/{roomId}/state/{eventType}/{stateKey}`
 ///
@@ -100,7 +100,7 @@ pub(crate) async fn get_state_events_route(
 		.state_accessor
 		.state_full_pdus(shortstatehash)
 		.map(Event::into_pdu)
-		.map(|pdu| pdu.without_private_unless_sender(Some(sender_user)))
+		.map(|pdu| pdu.served_unfolded_to(Some(sender_user)))
 		.broad_then(async |pdu| with_membership(&services, pdu, sender_user, encrypted).await)
 		.map(Event::into_format)
 		.collect()
@@ -158,7 +158,7 @@ pub(crate) async fn get_state_events_for_key_route(
 		.state_accessor
 		.state_get(shortstatehash, &body.event_type, &body.state_key)
 		.map_err(failed)
-		.map_ok(|event| event.without_private_unless_sender(Some(sender_user)))
+		.map_ok(|event| event.served_unfolded_to(Some(sender_user)))
 		.await?;
 
 	let event_or_content = match body.format {
@@ -209,10 +209,33 @@ async fn send_state_event_for_key_helper(
 ) -> Result<OwnedEventId> {
 	allowed_to_send_state_event(services, sender, room_id, event_type, state_key, json).await?;
 
+	let pdu = PduBuilder {
+		event_type: event_type.clone().into(),
+		content: Content::from_raw_value(json.json()),
+		state_key: Some(state_key.into()),
+		timestamp,
+		..Default::default()
+	};
+
 	let state_lock = services.state.mutex.lock(room_id).await;
 
 	if *event_type == StateEventType::RoomMember {
 		check_member_content_size(services, sender, room_id, state_key, json).await?;
+	}
+
+	if let Some(invitee) = services.membership.remote_invitee(&pdu) {
+		return services
+			.membership
+			.federate_invite(RemoteInvite {
+				sender,
+				invitee: &invitee,
+				room_id,
+				invite: pdu,
+				state_lock,
+				answer_within: None,
+			})
+			.await
+			.and_then(|(event_id, sent)| sent.map(|()| event_id));
 	}
 
 	let current = match state_dedup_eligible(event_type, timestamp.as_ref()) {
@@ -241,18 +264,7 @@ async fn send_state_event_for_key_helper(
 
 	let event_id = services
 		.timeline
-		.build_and_append_pdu(
-			PduBuilder {
-				event_type: event_type.to_string().into(),
-				content: serde_json::from_str(json.json().get())?,
-				state_key: Some(state_key.into()),
-				timestamp,
-				..Default::default()
-			},
-			sender,
-			room_id,
-			&state_lock,
-		)
+		.build_and_append_pdu(pdu, sender, room_id, &state_lock)
 		.await?;
 
 	Ok(event_id)
@@ -582,7 +594,13 @@ async fn validate_member(
 		return Err!(Request(Forbidden("This room is banned on this homeserver.")));
 	}
 
-	if membership_content.membership == MembershipState::Invite
+	let invite = membership_content.membership == MembershipState::Invite;
+
+	if invite {
+		invite_check(services, sender, room_id).await?;
+	}
+
+	if invite
 		&& services.globals.user_is_local(&target_user)
 		&& services
 			.users

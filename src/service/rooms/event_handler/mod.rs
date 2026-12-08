@@ -7,6 +7,7 @@
 
 mod acl_check;
 mod backoff;
+mod eval;
 mod fetch_auth;
 mod fetch_prev;
 mod fetch_state;
@@ -17,6 +18,7 @@ mod outlier_state;
 mod parse_incoming_pdu;
 mod policy_server;
 mod prev_walk;
+mod provenance;
 mod resolve_state;
 mod state_at_incoming;
 mod state_local_build;
@@ -25,10 +27,9 @@ mod upgrade_outlier_pdu;
 use std::{fmt::Write, num::NonZeroUsize, sync::Arc};
 
 use async_trait::async_trait;
-use ruma::{EventId, OwnedRoomId, RoomVersionId, events::AnyStrippedStateEvent, serde::Raw};
-use tuwunel_core::{Result, implement, utils::MutexMap};
+use ruma::{OwnedRoomId, RoomVersionId, events::AnyStrippedStateEvent, serde::Raw};
+use tuwunel_core::{Result, utils::MutexMap};
 use tuwunel_database::Map;
-use tuwunel_matrix::PduEvent;
 
 use self::{
 	backoff::BackoffCounters,
@@ -37,7 +38,7 @@ use self::{
 };
 pub use self::{
 	backoff::{BackoffMetrics, Verdicts},
-	policy_server::PolicyCheck,
+	policy_server::{OutgoingPolicy, PolicyCheck},
 	prev_walk::{
 		InFlightWalk, Outcome as PrevWalkOutcome, PrevWalkMetrics, PrevWalkPass, PrevWalkRoom,
 		Walk,
@@ -65,9 +66,9 @@ pub struct Service {
 	/// Gapped incoming events whose passes are in flight.
 	///
 	/// An entry lives exactly as long as its pass. Top-level timeline passes run
-	/// under the room's `mutex_federation` except for remote invites and a local
-	/// join's federation fallback, so entries stay within one per room holding its
-	/// federation mutex, plus any passes those two callers have in flight.
+	/// under the room's `mutex_federation`, so a room holding that mutex has at
+	/// most one entry. A local join's federation fallback runs outside it and
+	/// adds whatever passes it has in flight.
 	prev_walks_in_flight: InFlightWalks,
 
 	backoff: BackoffCounters,
@@ -122,17 +123,6 @@ impl crate::Service for Service {
 	}
 
 	fn name(&self) -> &str { make_name(module_path!()) }
-}
-
-#[implement(Service)]
-#[tracing::instrument(
-	name = "fetch",
-	level = "trace",
-	skip_all,
-	fields(%event_id)
-)]
-async fn event_fetch(&self, event_id: &EventId) -> Result<PduEvent> {
-	self.services.timeline.get_pdu(event_id).await
 }
 
 /// Extract a room's version from the create event in a stripped-state list (as

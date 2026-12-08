@@ -58,6 +58,10 @@ pub(crate) mod well_known;
 
 mod utils;
 
+#[cfg(feature = "livekit")]
+pub(crate) use self::rtc::{
+	delegate_delayed_leave_route, get_livekit_token_route, livekit_webhook_route,
+};
 pub(crate) use self::{
 	account::{
 		add_3pid_route, change_password_route, deactivate_route, delete_3pid_route,
@@ -73,7 +77,7 @@ pub(crate) use self::{
 		set_global_account_data_route, set_room_account_data_route,
 	},
 	alias::{create_alias_route, delete_alias_route, get_alias_route},
-	appservice::appservice_ping,
+	appservice::{appservice_ping, fed_proxy_route},
 	backup::{
 		add_backup_keys_for_room_route, add_backup_keys_for_session_route, add_backup_keys_route,
 		create_backup_version_route, delete_backup_keys_for_room_route,
@@ -120,9 +124,9 @@ pub(crate) use self::{
 	},
 	membership::{
 		ban_user_route, forget_room_route, get_member_events_route, invite_user_route,
-		join_room_by_id_or_alias_route, join_room_by_id_route, joined_members_route,
-		joined_rooms_route, kick_user_route, knock_room_route, leave_room_route,
-		unban_user_route,
+		is_joined_route, join_room_by_id_or_alias_route, join_room_by_id_route,
+		joined_members_route, joined_rooms_route, kick_user_route, knock_room_route,
+		leave_room_route, unban_user_route,
 	},
 	message::{get_message_events_route, ignored_filter, is_ignored_pdu},
 	openid::create_openid_token_route,
@@ -155,7 +159,7 @@ pub(crate) use self::{
 		get_room_event_route, get_room_summary, get_room_summary_legacy, room_initial_sync_route,
 		upgrade_room_route,
 	},
-	rtc::get_transports_route,
+	rtc::{get_transports_route, get_transports_unstable_route},
 	search::search_events_route,
 	session::{
 		get_login_types_route, login_route, login_token_route, logout_all_route, logout_route,
@@ -177,7 +181,7 @@ pub(crate) use self::{
 	to_device::send_event_to_device_route,
 	tuwunel::{tuwunel_local_user_count, tuwunel_remote_version, tuwunel_server_version},
 	typing::create_typing_event_route,
-	unstable::get_mutual_rooms_route,
+	unstable::{get_mutual_rooms_route, get_mutual_rooms_unstable_route},
 	user_directory::search_users_route,
 	versions::get_supported_versions_route,
 	voip::turn_server_route,
@@ -188,7 +192,7 @@ pub use self::{
 	directory::get_public_rooms_filtered_helper,
 	keys::{claim_keys_helper, get_keys_helper},
 	message::{MessagesArgs, get_messages, with_membership},
-	notice::{notice_tag, room_is_notice},
+	notice::room_is_notice,
 	space::{HierarchyArgs, get_client_hierarchy},
 	sync::calculate_heroes,
 };

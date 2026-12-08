@@ -2,6 +2,7 @@ pub(crate) mod account;
 pub(crate) mod auth_issuer;
 pub(crate) mod auth_metadata;
 pub(crate) mod authorize;
+mod browser_session;
 pub(crate) mod complete;
 pub(crate) mod device;
 pub(crate) mod jwks;
@@ -23,7 +24,10 @@ use ruma::{OwnedUserId, UserId};
 use serde_json::json;
 use tuwunel_api::router::{ClientIp, RateLimitIp, State};
 pub(crate) use tuwunel_core::utils::url::{redirect_allowlisted, url_encode};
-use tuwunel_core::{Result, err, mod_ctor, mod_dtor};
+use tuwunel_core::{
+	Result, err, mod_ctor, mod_dtor,
+	utils::{html::escape as html_escape, random_string},
+};
 use tuwunel_service::{Services, users::LoginToken};
 use url::Url;
 
@@ -50,6 +54,8 @@ pub(crate) use self::{
 
 const OIDC_REQ_ID_LENGTH: usize = 32;
 
+const LOGIN_TOKEN_LENGTH: usize = 32;
+
 fn oauth_error(status: StatusCode, error: &str, description: &str) -> Response<Body> {
 	let body = json!({
 		"error": error,
@@ -63,6 +69,16 @@ fn oauth_error(status: StatusCode, error: &str, description: &str) -> Response<B
 async fn require_account_usable(services: &Services, user_id: &UserId) -> Result {
 	services.users.deactivated_check(user_id).await?;
 	services.users.locked_check(user_id).await
+}
+
+/// Mints the single-use login token our own pages hand to their callbacks.
+///
+/// It carries no provider, as for a user authenticated by password.
+fn mint_login_token(services: &Services, user_id: &UserId) -> String {
+	let token = random_string(LOGIN_TOKEN_LENGTH);
+	let _expires_in = services.users.create_login_token(user_id, &token);
+
+	token
 }
 
 async fn consume_login_token(services: &Services, token: Option<&str>) -> Result<OwnedUserId> {
@@ -139,6 +155,28 @@ fn sso_redirect_url(base: &str, idp_id: &str, callback: &Url) -> Result<Url> {
 
 	Ok(sso_url)
 }
+
+/// A page that sends the browser on to `url` by refresh, with a link for a
+/// browser that does not refresh.
+///
+/// Chromium enforces a page's `form-action 'self'` across the redirects after
+/// a form submission. Answering one with this page instead ends that
+/// navigation here, so the refresh starts a navigation of its own.
+fn refresh_html(url: &str) -> String { REFRESH_HTML.replace("{href}", &html_escape(url)) }
+
+static REFRESH_HTML: &str = r#"
+<!DOCTYPE html>
+<html lang="en">
+	<head>
+		<meta charset="UTF-8">
+		<meta http-equiv="refresh" content="0; URL={href}">
+		<title>Continue</title>
+	</head>
+	<body>
+		<p>Continue signing in.</p>
+		<a href="{href}">Continue</a>
+	</body>
+</html>"#;
 
 mod_ctor! {}
 mod_dtor! {}

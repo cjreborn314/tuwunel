@@ -12,20 +12,33 @@ use ruma::api::{
 };
 use tower_http::set_header::SetResponseHeaderLayer;
 use tuwunel_api::router::RouterExt;
-use tuwunel_core::{Server, err};
+use tuwunel_core::{
+	Server,
+	config::{LEGACY_SSO_CALLBACK_PATH, SSO_CALLBACK_PATH},
+	err,
+};
 
 use crate::{
-	self as client, State, put_msc4388_route, send_message_event_or_delayed_route,
-	send_state_event_or_delayed_route, sso_callback_route,
+	self as client, State, is_joined_route, put_msc4388_route,
+	send_message_event_or_delayed_route, send_state_event_or_delayed_route, sso_callback_route,
 };
+#[cfg(feature = "livekit")]
+use crate::{delegate_delayed_leave_route, get_livekit_token_route, livekit_webhook_route};
 
 /// Builds the client endpoint routes.
 ///
-/// Federation and media settings select the configured route variants.
+/// Federation, media and identity provider settings select the configured
+/// route variants.
 pub fn build(server: &Server) -> Router<State> {
 	let config = &server.config;
 	let router = Router::new();
 	let router = register_client_auth_routes(router);
+	let router = if config.mounts_legacy_sso_callback() {
+		router.route(concat!("/", LEGACY_SSO_CALLBACK_PATH, "/{idp_id}"), get(sso_callback_route))
+	} else {
+		router
+	};
+
 	let router = register_client_profile_and_data_routes(router);
 	let router = register_client_keys_and_backup_routes(router);
 	let router = register_client_room_routes(router);
@@ -38,6 +51,17 @@ pub fn build(server: &Server) -> Router<State> {
 
 	let router = register_delayed_event_routes(router);
 	let router = register_client_misc_routes(router);
+
+	#[cfg(feature = "livekit")]
+	let router = if config.livekit.is_enabled() {
+		router
+			.ruma_route(&get_livekit_token_route)
+			.ruma_route(&delegate_delayed_leave_route)
+			.route("/_tuwunel/livekit/webhook", post(livekit_webhook_route))
+	} else {
+		router
+	};
+
 	let router = register_rendezvous_routes(router);
 	let router = if config.federation.enable {
 		router.route("/_tuwunel/local_user_count", get(client::tuwunel_local_user_count))
@@ -64,7 +88,7 @@ fn register_client_auth_routes(router: Router<State>) -> Router<State> {
 		.ruma_route(&client::refresh_token_route)
 		.ruma_route(&client::sso_login_route)
 		.ruma_route(&client::sso_login_with_provider_route)
-		.route("/_matrix/client/unstable/login/sso/callback/{idp_id}", get(sso_callback_route))
+		.route(concat!("/", SSO_CALLBACK_PATH, "/{idp_id}"), get(sso_callback_route))
 		.ruma_route(&client::sso_fallback_route)
 		.ruma_route(&client::whoami_route)
 		.ruma_route(&client::logout_route)
@@ -145,6 +169,7 @@ fn register_client_keys_and_backup_routes(router: Router<State>) -> Router<State
 fn register_client_room_routes(router: Router<State>) -> Router<State> {
 	router
 		.ruma_route(&client::appservice_ping)
+		.ruma_route(&client::fed_proxy_route)
 		.ruma_route(&client::set_read_marker_route)
 		.ruma_route(&client::create_receipt_route)
 		.ruma_route(&client::create_typing_event_route)
@@ -159,6 +184,7 @@ fn register_client_room_routes(router: Router<State>) -> Router<State> {
 		.ruma_route(&client::join_room_by_id_route)
 		.ruma_route(&client::join_room_by_id_or_alias_route)
 		.ruma_route(&client::joined_members_route)
+		.ruma_route(&is_joined_route)
 		.ruma_route(&client::knock_room_route)
 		.ruma_route(&client::leave_room_route)
 		.ruma_route(&client::forget_room_route)
@@ -181,6 +207,7 @@ fn register_client_room_routes(router: Router<State>) -> Router<State> {
 		.ruma_route(&client::get_location_for_room_alias_route)
 		.ruma_route(&client::upgrade_room_route)
 		.ruma_route(&client::get_mutual_rooms_route)
+		.ruma_route(&client::get_mutual_rooms_unstable_route)
 		.ruma_route(&client::get_room_summary)
 		.route(
 			"/_matrix/client/unstable/im.nheko.summary/rooms/{room_id_or_alias}/summary",
@@ -304,6 +331,7 @@ fn register_client_misc_routes(router: Router<State>) -> Router<State> {
 	router
 		.ruma_route(&client::turn_server_route)
 		.ruma_route(&client::get_transports_route)
+		.ruma_route(&client::get_transports_unstable_route)
 		.ruma_route(&client::well_known_support)
 		.ruma_route(&client::well_known_client)
 		.ruma_route(&client::tuwunel_remote_version)

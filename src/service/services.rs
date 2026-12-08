@@ -8,6 +8,8 @@ use tuwunel_core::{
 use tuwunel_database::Database;
 
 pub(crate) use crate::OnceServices;
+#[cfg(feature = "livekit")]
+use crate::livekit::Service as LivekitService;
 use crate::{
 	account_data, admin, appservice, client, config, deactivate, delayed_events, emergency,
 	federation, fetcher, globals, key_backups, login_ratelimit,
@@ -30,6 +32,9 @@ pub struct Services {
 	pub fetcher: Arc<fetcher::Service>,
 	pub globals: Arc<globals::Service>,
 	pub key_backups: Arc<key_backups::Service>,
+	/// LiveKit tokens for MatrixRTC calls (MSC4195).
+	#[cfg(feature = "livekit")]
+	pub livekit: Arc<LivekitService>,
 	pub login_ratelimit: Arc<login_ratelimit::Service>,
 	pub media: Arc<media::Service>,
 	pub presence: Arc<presence::Service>,
@@ -52,6 +57,8 @@ pub struct Services {
 	pub state_cache: Arc<rooms::state_cache::Service>,
 	pub state_compressor: Arc<rooms::state_compressor::Service>,
 	pub storage: Arc<storage::Service>,
+	/// MSC4354 sticky events: their expiry index and withheld re-evaluation.
+	pub sticky: Arc<rooms::sticky::Service>,
 	pub threads: Arc<rooms::threads::Service>,
 	pub timeline: Arc<rooms::timeline::Service>,
 	pub typing: Arc<rooms::typing::Service>,
@@ -103,6 +110,8 @@ pub async fn build(server: Arc<Server>) -> Result<Arc<Self>> {
 		fetcher: fetcher::Service::build(&args)?,
 		globals: globals::Service::build(&args)?,
 		key_backups: key_backups::Service::build(&args)?,
+		#[cfg(feature = "livekit")]
+		livekit: LivekitService::build(&args)?,
 		media: media::Service::build(&args)?,
 		presence: presence::Service::build(&args)?,
 		pusher: pusher::Service::build(&args)?,
@@ -123,6 +132,7 @@ pub async fn build(server: Arc<Server>) -> Result<Arc<Self>> {
 		state_cache: rooms::state_cache::Service::build(&args)?,
 		state_compressor: rooms::state_compressor::Service::build(&args)?,
 		storage: storage::Service::build(&args)?,
+		sticky: rooms::sticky::Service::build(&args)?,
 		threads: rooms::threads::Service::build(&args)?,
 		timeline: rooms::timeline::Service::build(&args)?,
 		typing: rooms::typing::Service::build(&args)?,
@@ -174,6 +184,8 @@ pub(crate) fn services(&self) -> impl Iterator<Item = Arc<dyn Service>> + Send {
 		cast!(self.fetcher),
 		cast!(self.globals),
 		cast!(self.key_backups),
+		#[cfg(feature = "livekit")]
+		cast!(self.livekit),
 		cast!(self.media),
 		cast!(self.presence),
 		cast!(self.pusher),
@@ -194,6 +206,7 @@ pub(crate) fn services(&self) -> impl Iterator<Item = Arc<dyn Service>> + Send {
 		cast!(self.state_cache),
 		cast!(self.state_compressor),
 		cast!(self.storage),
+		cast!(self.sticky),
 		cast!(self.threads),
 		cast!(self.timeline),
 		cast!(self.typing),

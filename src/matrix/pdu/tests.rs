@@ -1,8 +1,26 @@
-use ruma::{RoomVersionId, event_id, events::AnySyncMessageLikeEvent, serde::Raw, user_id};
-use serde_json::{json, value::to_raw_value};
+use ruma::{
+	CanonicalJsonObject, RoomVersionId,
+	api::error::ErrorKind,
+	event_id,
+	events::{
+		AnyMessageLikeEvent, AnySyncMessageLikeEvent, AnySyncTimelineEvent, AnyTimelineEvent,
+	},
+	room_id,
+	serde::Raw,
+	user_id,
+};
+use serde_json::{
+	json,
+	value::{RawValue as RawJsonValue, to_raw_value},
+};
+use tuwunel_core::Error;
 
-use super::{Count, DELAY_ID, Pdu, Unsigned};
-use crate::Event;
+use super::{Content, Count, DELAY_ID, Pdu, Unsigned, into_outgoing_federation};
+use crate::{
+	Event,
+	event::{STICKY_KEY, STICKY_TTL_KEY, Sticky},
+	room_version::rules,
+};
 
 fn message_pdu() -> Pdu {
 	serde_json::from_value(json!({
@@ -40,6 +58,98 @@ fn sync_message_like_without_unsigned_borrows_pdu() {
 		.expect("formatted event should be valid JSON");
 
 	assert_eq!(formatted["type"], "com.example.custom", "custom event type was lost");
+}
+
+#[test]
+fn room_formats_name_the_thread_latest_room() {
+	let threaded = |latest: serde_json::Value| {
+		message_pdu_with(&json!({
+			"age": 4,
+			"m.relations": {
+				"m.replace": { "event_id": "$edit:example.com" },
+				"m.thread": { "count": 1, "latest_event": latest },
+			},
+		}))
+	};
+
+	let pdu = threaded(json!({ "event_id": "$latest:example.com" }));
+	let timeline: Raw<AnyTimelineEvent> = pdu.to_format();
+	let message_like: Raw<AnyMessageLikeEvent> = pdu.to_format();
+	let room_formats = [("timeline", timeline.json()), ("message-like", message_like.json())];
+
+	for (format, event) in room_formats {
+		let unsigned = formatted_unsigned(event);
+		let relations = &unsigned["m.relations"];
+		let latest = &relations["m.thread"]["latest_event"];
+
+		assert_eq!(latest["room_id"], "!room:example.com", "{format}: the latest's room");
+		assert_eq!(relations["m.replace"]["event_id"], "$edit:example.com", "{format}: the edit");
+		assert_eq!(unsigned["age"], 4, "{format}: age");
+	}
+
+	let sync: Raw<AnySyncTimelineEvent> = pdu.to_format();
+	let sync = formatted_unsigned(sync.json());
+	let latest = &sync["m.relations"]["m.thread"]["latest_event"];
+
+	assert_eq!(latest, &json!({ "event_id": "$latest:example.com" }), "sync named the room");
+
+	let named = threaded(json!({ "event_id": "$latest:example.com", "room_id": "!other:a.b" }));
+	let named: Raw<AnyTimelineEvent> = named.to_format();
+	let named = formatted_unsigned(named.json());
+
+	assert_eq!(named["m.relations"]["m.thread"]["latest_event"]["room_id"], "!other:a.b");
+
+	let bare: Raw<AnyTimelineEvent> = message_pdu_with(&json!({ "age": 4 })).to_format();
+
+	assert_eq!(formatted_unsigned(bare.json()), json!({ "age": 4 }));
+}
+
+fn message_pdu_with(unsigned: &serde_json::Value) -> Pdu {
+	let unsigned =
+		Unsigned::from_json_string(unsigned.to_string()).expect("valid raw unsigned object");
+
+	Pdu {
+		unsigned: Some(unsigned),
+		..message_pdu()
+	}
+}
+
+fn formatted_unsigned(event: &RawJsonValue) -> serde_json::Value {
+	serde_json::from_str(event.get())
+		.map(|mut event: serde_json::Value| event["unsigned"].take())
+		.expect("formatted event should be valid JSON")
+}
+
+#[test]
+fn relation_child_reads_any_rel_type_and_fails_closed() {
+	let with_content = |content: &str| Pdu {
+		content: Content::from_json_string(content.to_owned()).expect("valid raw content"),
+		..message_pdu()
+	};
+
+	let children = [
+		r#"{"m.relates_to": {"rel_type": "m.caption_fallback", "m.in_reply_to": {}}}"#,
+		r#"{"m.relates_to": {"rel_type": "m.annotation", "event_id": "$target:example.com"}}"#,
+		r#"{"m.relates_to": "$target:example.com"}"#,
+		r#"{"m.relates_to": [null]}"#,
+		r#"{"m.relates_to": {"rel_type": "m.thread", "rel_type": "m.thread"}}"#,
+		r#"{"m.relates_to": {}, "m.relates_to": {}}"#,
+	];
+
+	let roots = [
+		r#"{"body": "plain"}"#,
+		r#"{"m.relates_to": null}"#,
+		r#"{"m.relates_to": {"rel_type": null}}"#,
+		r#"{"m.relates_to": {"m.in_reply_to": {"event_id": "$target:example.com"}}}"#,
+	];
+
+	for content in children {
+		assert!(with_content(content).is_relation_child(), "not a relation child: {content}");
+	}
+
+	for content in roots {
+		assert!(!with_content(content).is_relation_child(), "a relation child: {content}");
+	}
 }
 
 #[test]
@@ -546,6 +656,36 @@ fn thread_latest_event_rejects_null_bundle_fields() {
 }
 
 #[test]
+fn thread_count_reads_only_the_thread_bundle_count() {
+	let counted = member_pdu(&json!({
+		"m.relations": {
+			"m.replace": { "count": 7 },
+			"m.thread": { "count": 3, "current_user_participated": false },
+		},
+	}));
+
+	assert_eq!(
+		counted
+			.thread_count()
+			.expect("valid thread count"),
+		Some(3)
+	);
+
+	let threadless = member_pdu(&json!({ "m.relations": { "m.replace": { "count": 7 } } }));
+
+	assert_eq!(
+		threadless
+			.thread_count()
+			.expect("valid relations"),
+		None
+	);
+
+	let malformed = member_pdu(&json!({ "m.relations": { "m.thread": { "count": "3" } } }));
+
+	assert!(malformed.thread_count().is_err(), "a non-numeric count was read");
+}
+
+#[test]
 fn remove_thread_latest_transaction_id_for_other_user() {
 	let mut pdu = member_pdu(&json!({
 		"age": 4612,
@@ -890,4 +1030,325 @@ fn private_removal_drops_unparsable_unsigned() {
 
 		assert_eq!(served.keys().collect::<Vec<_>>(), ["age"], "served part of: {unsigned}");
 	}
+}
+
+#[test]
+fn remove_aggregations_keeps_other_unsigned_fields() {
+	let unsigned = json!({
+		"prev_content": { "membership": "invite" },
+		"transaction_id": "secret",
+		"m.relations": {
+			"m.replace": { "event_id": "$edit:example.com" },
+			"m.thread": { "count": 1 },
+		},
+	});
+
+	let pdu = member_pdu(&unsigned).without_aggregations();
+	let unsigned = pdu.unsigned.expect("unsigned kept");
+	let unsigned: serde_json::Value =
+		serde_json::from_str(unsigned.json().get()).expect("valid unsigned");
+
+	let expected = json!({
+		"prev_content": { "membership": "invite" },
+		"transaction_id": "secret",
+	});
+
+	assert_eq!(unsigned, expected, "removal changed the other fields");
+}
+
+#[test]
+fn remove_aggregations_omits_emptied_unsigned() {
+	let unsigned = json!({ "m.relations": { "m.thread": { "count": 1 } } });
+	let pdu = member_pdu(&unsigned).without_aggregations();
+
+	assert!(pdu.unsigned.is_none(), "kept an emptied unsigned object");
+}
+
+#[test]
+fn remove_aggregations_decodes_escaped_key() {
+	let unsigned = r#"{"m\u002erelations":{"m.thread":{"count":1}},"age":1}"#;
+	let pdu = member_pdu_with_raw_unsigned(unsigned).without_aggregations();
+	let unsigned = pdu.unsigned.expect("unsigned kept");
+
+	assert_eq!(unsigned.json().get(), r#"{"age":1}"#, "escaped relations key survived");
+}
+
+#[test]
+fn remove_aggregations_drops_unreadable_unsigned() {
+	let unreadable = [
+		r#""m.relations""#,
+		r#"["m.relations", {}]"#,
+		r#"{ "m.relations": {}, "m.relations": {} }"#,
+	];
+
+	for unsigned in unreadable {
+		let pdu = member_pdu_with_raw_unsigned(unsigned).without_aggregations();
+
+		assert!(pdu.unsigned.is_none(), "kept unreadable unsigned: {unsigned}");
+	}
+}
+
+#[test]
+fn remove_aggregations_leaves_absent_untouched() {
+	let absent = Pdu { unsigned: None, ..member_pdu(&json!({})) };
+
+	assert!(absent.without_aggregations().unsigned.is_none(), "added unsigned data");
+
+	let untouched = [
+		r#"{"prev_sender":"@bob:example.com","age":1}"#,
+		r#"{"prev_content":{"topic":"m.relations"},"age":1}"#,
+	];
+
+	for unsigned in untouched {
+		let pdu = member_pdu_with_raw_unsigned(unsigned).without_aggregations();
+		let kept = pdu.unsigned.expect("unsigned kept");
+
+		assert_eq!(kept.json().get(), unsigned, "rewrote unsigned without aggregations");
+	}
+}
+
+#[test]
+fn incoming_create_keeps_its_room_identity() {
+	let room = room_id!("!create");
+	let event = event_id!("$create");
+	let rules = rules(&RoomVersionId::V12).expect("v12 rules");
+	let create: CanonicalJsonObject = serde_json::from_value(json!({
+		"type": "m.room.create",
+		"sender": "@alice:example.com",
+		"state_key": "",
+		"content": { "room_version": "12" },
+		"prev_events": [],
+		"auth_events": [],
+		"origin_server_ts": 1,
+		"depth": 1,
+		"hashes": { "sha256": "hash" },
+	}))
+	.expect("create event object");
+
+	let (pdu, object) = Pdu::from_object_federation(room, event, create.clone(), &rules)
+		.expect("restore the room ID of its create event");
+
+	assert_eq!(pdu.room_id(), room);
+	assert_eq!(pdu.event_id(), event);
+	assert_eq!(object["room_id"].as_str(), Some(room.as_str()));
+	assert_eq!(object["event_id"].as_str(), Some(event.as_str()));
+
+	let error = Pdu::from_object_federation(room, event_id!("$other"), create.clone(), &rules)
+		.expect_err("only the create event named by the room is valid");
+
+	assert_invalid_param(&error, "is not the create event of");
+
+	let explicit = with_room_id(create, "!explicit:example.com");
+	let error = Pdu::from_object_federation(room, event, explicit, &rules)
+		.expect_err("an explicit room ID must agree with the expected room");
+
+	assert_invalid_param(&error, "in wrong room");
+}
+
+fn assert_invalid_param(error: &Error, fragment: &str) {
+	assert_eq!(error.kind(), ErrorKind::InvalidParam, "{error}");
+	assert!(error.message().contains(fragment), "{error}");
+}
+
+fn with_room_id(mut create: CanonicalJsonObject, room_id: &str) -> CanonicalJsonObject {
+	create.insert("room_id".into(), room_id.into());
+	create
+}
+
+#[test]
+fn outgoing_federation_omits_unsigned() {
+	let unsigned = json!({
+		"transaction_id": "secret",
+		"prev_content": { "msgtype": "m.text", "body": "earlier" },
+		"m.relations": {
+			"m.thread": {
+				"count": 1,
+				"latest_event": {
+					"content": { "msgtype": "m.text", "body": "reply" },
+					"unsigned": { "transaction_id": "nested" },
+				},
+			},
+		},
+	});
+
+	let pdu = outgoing(&unsigned, &RoomVersionId::V11);
+
+	assert!(!pdu.contains_key("unsigned"), "outgoing event kept unsigned data");
+	assert!(pdu.contains_key("room_id"), "outgoing event lost its room ID");
+	assert!(pdu.contains_key("hashes"), "outgoing event lost its hashes");
+}
+
+fn outgoing(unsigned: &serde_json::Value, room_version: &RoomVersionId) -> CanonicalJsonObject {
+	let pdu = serde_json::from_value(json!({
+		"type": "m.room.message",
+		"content": { "msgtype": "m.text", "body": "root" },
+		"event_id": "$root:example.com",
+		"room_id": "!room:example.com",
+		"sender": "@alice:example.com",
+		"prev_events": ["$prev:example.com"],
+		"auth_events": ["$auth:example.com"],
+		"origin_server_ts": 1_838_188_000,
+		"depth": 12,
+		"hashes": { "sha256": "thishashcoversallfieldsincasethisisredacted" },
+		"unsigned": unsigned,
+	}))
+	.expect("valid pdu object");
+
+	into_outgoing_federation(pdu, room_version)
+}
+
+#[test]
+fn outgoing_federation_omits_non_object_unsigned() {
+	for unsigned in [json!("transaction_id"), json!(["transaction_id", "secret"])] {
+		let pdu = outgoing(&unsigned, &RoomVersionId::V11);
+
+		assert!(!pdu.contains_key("unsigned"), "outgoing event kept unsigned: {unsigned}");
+	}
+}
+
+#[test]
+fn outgoing_federation_without_rules_omits_unsigned() {
+	let room_version = RoomVersionId::try_from("org.example.unknown").expect("custom version");
+	let pdu = outgoing(&json!({ "transaction_id": "secret" }), &room_version);
+
+	assert!(!pdu.contains_key("unsigned"), "unknown room version kept unsigned data");
+	assert!(!pdu.contains_key("event_id"), "unknown room version kept the event ID");
+}
+
+const STICKY_START: u64 = 1_838_188_000;
+
+#[test]
+fn sticky_formats_carry_the_key_and_remaining_time() {
+	let pdu = sticky_pdu(600_000);
+	let now = STICKY_START + 100_000;
+	let sync: Raw<AnySyncTimelineEvent> = pdu.to_format_at(now);
+	let room: Raw<AnyTimelineEvent> = pdu.to_format_at(now);
+
+	for (format, event) in [("sync", sync.json()), ("room", room.json())] {
+		let event = formatted(event);
+
+		assert_eq!(event[STICKY_KEY], json!({ "duration_ms": 600_000 }), "{format}: key");
+		assert_eq!(event["unsigned"][STICKY_TTL_KEY], 500_000, "{format}: remaining time");
+		assert_eq!(event["unsigned"]["age"], 4, "{format}: the rest of unsigned");
+	}
+}
+
+fn sticky_pdu(duration_ms: u64) -> Pdu {
+	Pdu {
+		sticky: Some(Sticky { duration_ms }),
+		..message_pdu()
+	}
+}
+
+fn formatted(event: &RawJsonValue) -> serde_json::Value {
+	serde_json::from_str(event.get()).expect("formatted event should be valid JSON")
+}
+
+#[test]
+fn expired_sticky_format_keeps_the_key_without_a_remaining_time() {
+	let sync: Raw<AnySyncTimelineEvent> =
+		sticky_pdu(600_000).to_format_at(STICKY_START + 600_000);
+
+	let event = formatted(sync.json());
+
+	assert_eq!(event[STICKY_KEY], json!({ "duration_ms": 600_000 }));
+	assert!(event["unsigned"].get(STICKY_TTL_KEY).is_none(), "expired copy kept a TTL");
+}
+
+#[test]
+fn plain_format_has_neither_the_key_nor_a_remaining_time() {
+	let sync: Raw<AnySyncTimelineEvent> = message_pdu().to_format_at(STICKY_START);
+	let event = formatted(sync.json());
+
+	assert!(event.get(STICKY_KEY).is_none(), "plain event gained the sticky key");
+	assert!(event["unsigned"].get(STICKY_TTL_KEY).is_none(), "plain event gained a TTL");
+}
+
+#[test]
+fn stored_copy_keeps_the_key_without_unsigned() {
+	let stored = sticky_pdu(600_000).to_sync_message_like_without_unsigned();
+	let event = formatted(stored.json());
+
+	assert_eq!(event[STICKY_KEY], json!({ "duration_ms": 600_000 }));
+	assert!(event.get("unsigned").is_none(), "stored copy carried unsigned");
+}
+
+#[test]
+fn nested_sticky_copy_gains_its_own_remaining_time() {
+	let pdu = message_pdu_with(&json!({
+		"m.relations": {
+			"m.thread": {
+				"count": 1,
+				"latest_event": {
+					"event_id": "$latest:example.com",
+					"origin_server_ts": STICKY_START,
+					"msc4354_sticky": { "duration_ms": 600_000 },
+				},
+			},
+		},
+	}));
+
+	let sync: Raw<AnySyncTimelineEvent> = pdu.to_format_at(STICKY_START + 100_000);
+	let unsigned = formatted_unsigned(sync.json());
+	let latest = &unsigned["m.relations"]["m.thread"]["latest_event"];
+
+	assert_eq!(latest["unsigned"][STICKY_TTL_KEY], 500_000, "nested copy's remaining time");
+	assert!(unsigned.get(STICKY_TTL_KEY).is_none(), "plain outer event gained a TTL");
+}
+
+#[test]
+fn lapsed_copies_lose_a_remaining_time_formatted_earlier() {
+	let pdu = message_pdu_with(&json!({
+		STICKY_TTL_KEY: 1_000,
+		"m.relations": {
+			"m.thread": {
+				"count": 1,
+				"latest_event": {
+					"event_id": "$latest:example.com",
+					"origin_server_ts": STICKY_START,
+					"msc4354_sticky": { "duration_ms": 600_000 },
+					"unsigned": { STICKY_TTL_KEY: 1_000 },
+				},
+			},
+		},
+	}));
+
+	let sync: Raw<AnySyncTimelineEvent> = pdu.to_format_at(STICKY_START + 700_000);
+	let unsigned = formatted_unsigned(sync.json());
+	let latest = &unsigned["m.relations"]["m.thread"]["latest_event"];
+
+	assert!(
+		latest["unsigned"].get(STICKY_TTL_KEY).is_none(),
+		"lapsed nested copy kept a TTL"
+	);
+	assert!(unsigned.get(STICKY_TTL_KEY).is_none(), "plain outer event kept a TTL");
+}
+
+#[test]
+fn built_unsigned_returns_to_the_event_and_its_json() {
+	let pdu = Pdu { unsigned: None, ..message_pdu() };
+	let pdu_json: CanonicalJsonObject =
+		serde_json::from_value(json!({ "unsigned": { "age": 4 } })).expect("canonical object");
+
+	let built = json!({ DELAY_ID: "delay" });
+	let unsigned =
+		Unsigned::from_json_string(built.to_string()).expect("valid raw unsigned object");
+
+	let (pdu, pdu_json) = pdu
+		.with_built_unsigned(pdu_json, Some(unsigned))
+		.expect("an unsigned object");
+
+	let restored: serde_json::Value = pdu
+		.unsigned
+		.as_ref()
+		.map(|unsigned| serde_json::from_str(unsigned.json().get()))
+		.transpose()
+		.expect("readable unsigned data")
+		.expect("unsigned data on the event");
+
+	assert_eq!(restored, built);
+	assert_eq!(
+		serde_json::to_value(&pdu_json["unsigned"]).expect("serializable unsigned data"),
+		json!({ "age": 4, DELAY_ID: "delay" })
+	);
 }

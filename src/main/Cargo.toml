@@ -88,6 +88,7 @@ default = [
 	"jemalloc_conf",
 	"jwt_login",
 	"ldap",
+	"livekit",
 	"lz4_compression",
 	"markdown",
 	"mas",
@@ -173,6 +174,12 @@ ldap = [
 	"tuwunel-api/ldap",
 	"tuwunel-api-client/ldap",
 	"tuwunel-service/ldap",
+]
+livekit = [
+	"tuwunel-api-client/livekit",
+	"tuwunel-api-federation/livekit",
+	"tuwunel-core/livekit",
+	"tuwunel-service/livekit",
 ]
 lz4_compression = [
 	"tuwunel-database/lz4_compression",
@@ -312,6 +319,7 @@ workspace = true
 axum.workspace = true
 axum-server.workspace = true
 axum-server.features = ["tls-rustls"]
+base64.workspace = true
 criterion.workspace = true
 futures.workspace = true
 image.workspace = true

@@ -410,6 +410,43 @@
 #
 #msc3202_transaction_extensions = false
 
+# Scopes the application service requests, as part of MSC4502.
+#
+# The registration-file key is `io.element.msc4502.scopes`; this
+# inline-config key is `scopes`. The one known scope,
+# `urn:matrix:client:io.element.msc4502:rooms:is_joined`, lets the
+# appservice ask whether any user or server is joined to a room. An
+# unknown scope grants nothing and is logged as a warning at startup.
+#
+#scopes = []
+
+# The path prefix the application service claims for proxied requests,
+# as part of MSC4512.
+#
+# The registration-file key is `io.element.msc4512.proxy_prefix`; this
+# inline-config key is `proxy_prefix`. Authenticated requests under
+# `/_matrix/client/<version>/<prefix>` and
+# `/_matrix/federation/<version>/<prefix>` are forwarded to `proxy_url`,
+# and the appservice may send federation requests under the prefix
+# through the MSC4512 `fed_proxy` endpoint. The one allowed prefix is
+# `rtc/livekit`. Give it together with `proxy_url`; an invalid claim, or
+# one another appservice holds, is ignored with a warning at startup.
+#
+# example: "rtc/livekit"
+#
+#proxy_prefix =
+
+# The URL proxied requests under `proxy_prefix` are forwarded to, as part
+# of MSC4512.
+#
+# The registration-file key is `io.element.msc4512.proxy_url`; this
+# inline-config key is `proxy_url`. It takes the forms `url` takes,
+# `unix:///absolute/path.sock` included.
+#
+# example: "http://lk-jwt-service:8080"
+#
+#proxy_url =
+
 
 ################################################################################
 # Appservice namespaces
@@ -748,6 +785,21 @@
 # reloadable: yes
 #
 #native_auth = false
+
+# Sets how long a browser stays signed in after a password sign-in on the
+# built-in login page, in seconds.
+#
+# While it lasts, approving a new device from that browser, as in QR code
+# login, goes straight to the approval page without asking for the
+# password again. The lifetime counts from the sign-in and is not extended
+# by use; a lowered value applies to existing sign-ins at once, a value
+# above 7776000 (90 days) counts as 90 days, and 0 turns browser sign-in
+# off. Changing the password, deactivating the account or signing out of
+# all devices ends it early.
+#
+# reloadable: yes
+#
+#browser_session_ttl = 2592000
 
 # Requires OIDC clients to request an
 # [MSC2967](https://github.com/matrix-org/matrix-spec-proposals/pull/2967)
@@ -2136,9 +2188,9 @@
 # empty `client_secret_file`. `issuer_url` is
 # required except for the `github`, `gitlab` and `google` brands.
 # Register `well_known.client` followed by
-# `/_matrix/client/unstable/login/sso/callback/<client_id>` as the redirect
-# URI at the provider; it is the default `callback_url`, so set that
-# yourself when `well_known.client` is unset.
+# `/_tuwunel/sso/callback/<client_id>` as the redirect URI at the provider;
+# it is the default `callback_url`, so set that yourself when
+# `well_known.client` is unset. The reverse proxy must forward `/_tuwunel/`.
 #
 # Minimal example:
 #
@@ -2218,11 +2270,17 @@
 #issuer_url =
 
 # The callback URL configured when registering the OAuth application with
-# the provider. Tuwunel's callback URL must be strictly formatted exactly
-# as instructed. The URL host must point directly at the matrix server and
-# use the following path:
-# `/_matrix/client/unstable/login/sso/callback/<client_id>` where
-# `<client_id>` is the same one configured for this provider above.
+# the provider.
+#
+# The URL host must point directly at the matrix server and use the path
+# `/_tuwunel/sso/callback/<client_id>`, where `<client_id>` is the one
+# configured for this provider above. When unset, it is derived from
+# `well_known.client` with that path, which a provider registered with the
+# old derived URL rejects until the new one is registered there. A
+# `callback_url` naming the legacy path
+# `/_matrix/client/unstable/login/sso/callback/<client_id>` keeps working
+# until 3.0 with a startup warning. A change takes effect on restart, not
+# on reload.
 #
 #callback_url =
 
@@ -2277,7 +2335,8 @@
 # compute a Matrix UserId for new registrations. Reviewing Tuwunel's
 # documentation will be necessary for a complete description in detail. An
 # empty array imposes no restriction here, avoiding generated fallbacks as
-# much as possible.
+# much as possible. Listed claims are tried in a fixed order, not in the
+# order given here.
 #
 # For simplicity we reserve a claim called "unique" which can be listed
 # alone to ensure *only* generated ID's are used for registrations.
@@ -2293,17 +2352,22 @@
 
 # Whether userinfo claims may grant access to an existing matching account.
 #
-# By default we skip matching users and register the first available
-# username, falling back to random characters to avoid conflicts; a trusted
-# provider instead finds the first matching user and grants access to it,
-# which is how an existing matrix account is associated with a provider and
-# also how one can be hijacked. A trusted provider's `email` claim is also
-# bound to a new account when it sends no `email_verified` claim, where an
-# untrusted one must mark it verified. Only set this option to true for
-# providers you self-host and control, never for public providers such as
-# GitHub or GitLab. An existing user can still be associated with an
-# untrusted provider, but only with the command '!admin query oauth
-# associate'.
+# By default we skip a claim naming an existing user and register the first
+# available username, falling back to a localpart derived from the provider
+# identity. A trusted provider also accepts a claim naming an existing user
+# and grants access to that account, which is how an existing matrix account
+# is associated with a provider and also how one can be hijacked. Claims are
+# still tried in their fixed order, so an earlier claim naming an available
+# username registers it instead. It never matches a username that
+# `forbidden_usernames` matches or that an appservice reserves, as its
+# sender user or within its exclusive user namespace. A trusted provider's
+# `email` claim is also bound to a new account when it sends no
+# `email_verified` claim, where an untrusted one must mark it verified.
+# Only set this option to true for providers you self-host and control,
+# never for public providers such as GitHub or GitLab. To associate an
+# existing user with an untrusted provider, use the command
+# `!admin query oauth associate`; to adopt the provider subjects of a
+# migrated database, use `!admin query oauth adopt`.
 #
 #trusted = false
 
@@ -2314,7 +2378,7 @@
 # to be generated for registration to not be denied with an error.
 #
 # Set this option to false if you operate a private server or a trusted
-# identity provider where random UserId's are undesirable; the result of a
+# identity provider where generated UserId's are undesirable; the result of a
 # misconfiguration or other issue where an error is warranted.
 #
 # This option should be set to true for public servers or some users may
@@ -2675,6 +2739,78 @@
 # example: "(objectClass=tuwunelAdmin)" or "(uid={username})"
 #
 #admin_filter =
+
+
+################################################################################
+# LiveKit calls (MSC4195)
+#
+# Issues LiveKit access tokens for MatrixRTC calls (Element Call and other
+# MSC4195 clients) from this server, so a LiveKit SFU needs no separate
+# lk-jwt-service. Clients ask this server for a token, and the server
+# creates the call's LiveKit room before answering. LiveKit learns neither
+# Matrix room IDs nor user IDs: room names and participant identities are
+# hashes.
+#
+# Set all three of `url`, `api_key` and `api_secret`; with none of them set
+# the native transport is off. The key pair must be one listed in LiveKit's
+# `keys` setting.
+#
+# Minimal example:
+#
+#     [global.livekit]
+#     url = "wss://livekit.example.com"
+#     api_key = "APIb3c1e9f07d"
+#     api_secret = "replace-with-the-livekit-api-secret"
+#
+# Then point LiveKit's webhook at this server. Without it, a user who left
+# or was banned from a room can rejoin its call for up to an hour with a
+# token issued before, and a delegated leave waits for the next poll. In
+# LiveKit's configuration, set `webhook.api_key` to this `api_key` and list
+# this server's `/_tuwunel/livekit/webhook` URL in `webhook.urls`:
+#
+#     webhook:
+#       api_key: APIb3c1e9f07d
+#       urls:
+#         - https://matrix.example.com/_tuwunel/livekit/webhook
+#
+# Tips:
+# - Startup refuses a section with only some of the three set, or a `url`
+#   that is not `ws://` or `wss://` or that carries a user name or password.
+# - Changes take a restart; a reload that changes this section is refused.
+#
+#[global.livekit]
+
+# WebSocket URL of the LiveKit SFU, as clients reach it.
+#
+# Clients receive it as the `m.livekit` transport, and a token request
+# naming any other URL is refused; the comparison is exact. The server
+# calls LiveKit's API at the same address over HTTP: `wss` becomes
+# `https` and `ws` becomes `http`, keeping any path. Unset by default; an
+# empty value is the same as unset.
+#
+# reloadable: no
+# example: "wss://livekit.example.com"
+#
+#url =
+
+# API key that names this server as the issuer of its LiveKit tokens.
+#
+# It must be a key in LiveKit's `keys` setting. Unset by default; an
+# empty value is the same as unset.
+#
+# reloadable: no
+# example: "APIb3c1e9f07d"
+#
+#api_key =
+
+# API secret paired with `api_key` in LiveKit's `keys` setting.
+#
+# It signs every token this server issues, so keep it private. Unset by
+# default; an empty value is the same as unset.
+#
+# reloadable: no
+#
+#api_secret =
 
 
 ################################################################################
@@ -3790,9 +3926,11 @@
 #max_fields_per_request = 64
 
 # Allows standard users to set or clear display names through the client
-# profile API.
+# profile API and the account management page.
 #
-# Server admins and appservices can always change display names.
+# Server admins and appservices can always change display names. With
+# this off, the account management page shows a standard user's display
+# name read-only.
 #
 # reloadable: yes
 #
@@ -4259,8 +4397,8 @@
 # Failed joins are logged without failing registration.
 #
 # reloadable: yes
-# example: ["#tuwunel:grin.hu",
-# "!l2xV0sd51lraysuRcsWVECge4NULaH3g-ou95vgDgiM"]
+# example: ["#tuwunel:tuwunel.love",
+# "!N8unjEIwmEJYneu9sq0dHB5ZvxckhwF6xPZQ8nEkQgg"]
 #
 #auto_join_rooms = []
 
@@ -5124,40 +5262,76 @@
 # Room policy servers (MSC4284)
 #
 # A room can name a policy server in its `m.room.policy` state event; that
-# server is asked to sign each event before it federates. These keys decide
-# whether this server takes part. Off by default, in which case policy
-# servers are ignored: outgoing events are not sent for signing and
-# incoming events are not checked.
+# server is asked to sign each event before it federates. On by default,
+# since the specification requires every server in such a room to take
+# part: an outgoing event the policy server does not sign is not sent and
+# the client request fails, and an incoming one is soft-failed.
 #
 # Tips:
-# - When enabled, an outgoing event the policy server refuses is not sent
-#   and the client request fails; an incoming event it refuses is
-#   soft-failed. When the policy server cannot be reached, events pass.
-# - `request_timeout` has no effect unless `enable = true`.
+# - A refusal is always honoured. `fail_open = true` lets events through
+#   when the policy server gives no verdict; together with a small
+#   `request_timeout` it sends after a short wait when the policy server is
+#   slow or down.
+# - A local user's leave, a kick or a ban is sent even when the policy
+#   server gives no verdict, so an outage never traps users in a room.
+# - Each request can take up to `request_timeout`. Messages sent to one
+#   room wait behind each other's requests, and a state change, membership
+#   change or redaction holds back everything else in the room until its own
+#   request is answered.
+# - `advisory_room_versions`, `fail_open` and `request_timeout` have no
+#   effect while `enable = false`.
 #
 #[global.rooms.policy_server]
 
-# Requests policy-server signatures for outgoing events under
+# Takes part in room policy servers under
 # [MSC4284](https://github.com/matrix-org/matrix-spec-proposals/pull/4284).
 #
-# For a room with a valid `m.room.policy` state event, we request a
-# signature from its policy server's federation `/sign` endpoint before
-# federating each event. Refusal aborts the local request; network and
-# timeout failures fail open with a warning log so a transient outage
-# does not silently take the room offline.
+# For a room with a valid `m.room.policy` state event, each outgoing
+# event is sent to the policy server's federation `/sign` endpoint before
+# it federates, and incoming events are checked for its signature.
+# Turning this off is not recommended: other servers in the room keep
+# enforcing, so local users see events the rest of the room hides, and
+# events sent from here are soft-failed elsewhere when the policy server
+# would have refused them.
 #
 # reloadable: yes
 #
-#enable = false
+#enable = true
+
+# Applies policy servers in rooms whose version treats the signature as
+# advisory.
+#
+# In these versions an event without a valid policy-server signature is
+# soft-failed rather than failing authorization: version 12 and every
+# earlier version. False ignores policy servers in those rooms only.
+#
+# reloadable: yes
+#
+#advisory_room_versions = true
+
+# Lets events through when the policy server gives no verdict.
+#
+# By default an outgoing event is not sent, and an incoming one is
+# soft-failed, unless the policy server signs it. When true, an event
+# passes when the policy server cannot be reached, times out, is backed
+# off, answers with an error other than a refusal, or returns a signature
+# that fails verification, and when this server's configuration forbids
+# contacting it. A refusal is honoured either way.
+#
+# reloadable: yes
+#
+#fail_open = false
 
 # Sets the policy-server request timeout in seconds under
 # [MSC4284](https://github.com/matrix-org/matrix-spec-proposals/pull/4284).
 #
-# This applies to outbound `/sign` calls and inbound signature fetches.
+# This applies to outbound `/sign` calls and inbound signature fetches. A
+# local send waits up to this long for its signature, and later messages
+# sent to the same room wait behind it.
 #
 # reloadable: yes
 #
-#request_timeout = 5
+#request_timeout = 30
 
 
 ################################################################################
@@ -5243,7 +5417,7 @@
 # Adds optional edit and reference summaries to events served to clients.
 # Both are off by default; most clients build these themselves, so enable
 # one only for a client that relies on it. Thread summaries are always
-# bundled and do not depend on these keys.
+# bundled; only the search limit below applies to them.
 #
 #[global.rooms.relations]
 
@@ -5273,6 +5447,20 @@
 # reloadable: yes
 #
 #bundle_references = false
+
+# Limits relation rows read to rebuild one thread summary for a
+# requester.
+#
+# A requester who ignores a thread participant, or who may not see the
+# thread's latest reply, gets the summary rebuilt from at most this many
+# of the root's newest relation rows; missing, unrelated, and redacted
+# events consume the budget. Hidden replies beyond it stay in the reply
+# count, and when no reply the requester may see is within it, the
+# summary is omitted.
+#
+# reloadable: yes
+#
+#thread_summary_search_limit = 1024
 
 
 ################################################################################
@@ -6340,9 +6528,17 @@
 #support_page =
 
 # LiveKit JWT endpoint.
-# Required for Element Call / MatrixRTC (MSC4143).
+#
+# The URL of lk-jwt-service, for Element Call / MatrixRTC (MSC4143).
+# `[global.livekit]` issues tokens without it, though clients that cannot
+# ask this server for a token still need lk-jwt-service.
 #
 # Note: You must also set `client` above to your homeserver URL.
+#
+# Clients receive it as a `livekit` transport, listed last: after any
+# `rtc_transports` entries and after the `m.livekit` transport of
+# `[global.livekit]`. MSC4143 reads that list as the server's order of
+# preference.
 #
 # reloadable: yes
 #
@@ -6350,14 +6546,23 @@
 
 # Custom MatrixRTC transports.
 #
-# If you're looking to setup Element Call / MatrixRTC with Livekit,
-# you should not use this option and instead set `livekit_url`.
-# This is only required if you want to configure a non-livekit MatrixRTC
-# transport. There are no known client implementations that support any
-# other transport types.
+# For a LiveKit SFU, `livekit_url` advertises lk-jwt-service and
+# `[global.livekit]` advertises its own transport; add entries here for
+# what those two do not cover. A LiveKit entry with only a `url` sends
+# clients to this server for their token. With `[global.livekit]` set,
+# add a `livekit` entry whose `url` is `livekit.url` for clients that
+# ignore `m.livekit`, such as Element Call 0.28.1 and 0.28.2.
 #
-# This option was previously the only way to configure a Livekit
-# transport. It has been superseded by `livekit_url`.
+# Entries are advertised in the order listed here, ahead of the
+# `m.livekit` transport of `[global.livekit]` and the `livekit_url`
+# transport, and MSC4143 reads that order as the server's preference.
+# With `[global.livekit]` set, startup warns about a LiveKit entry with a
+# `url` but no `livekit_service_url` whose `url` is not `livekit.url`:
+# clients would ask this server for a token it cannot issue. Each `type`
+# must be 1 to 255 characters from `[a-z0-9._-]`, starting with a
+# lowercase letter (the Matrix namespaced identifier grammar); an entry
+# that breaks this, or is not a table with a string `type`, stops
+# startup, and a config reload carrying one is refused.
 #
 # Example:
 # [global.well_known]
@@ -6365,7 +6570,7 @@
 #
 # [[global.well_known.rtc_transports]]
 # type = "livekit"
-# livekit_service_url = "https://livekit.yourdomain.com"
+# url = "wss://livekit.yourdomain.com"
 #
 # reloadable: yes
 #

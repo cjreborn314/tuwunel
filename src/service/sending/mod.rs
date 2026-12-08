@@ -32,7 +32,10 @@ pub use self::{
 	sender::{EDU_LIMIT, PDU_LIMIT},
 };
 use self::{queue::Control, worker::num_senders};
-use crate::rooms::timeline::RawPduId;
+use crate::{
+	appservice::{RegistrationInfo, receivers},
+	rooms::timeline::RawPduId,
+};
 
 type Channel<T> = (Sender<T>, Receiver<T>);
 
@@ -286,10 +289,11 @@ where
 
 /// Queue an EDU for every appservice interested in a room.
 ///
-/// An appservice is interested when it receives ephemeral events and the room
-/// is in its namespace, it is present in the room, or one of the room's local
-/// aliases matches. The serializer writes `EphemeralData`, not a federation
-/// `Edu`, once per matching appservice.
+/// An appservice is interested when it has a URL and receives ephemeral
+/// events, and the room matches it: the room is in its namespace, the
+/// appservice is present in the room, or one of the room's local aliases
+/// matches. The serializer writes `EphemeralData`, not a federation `Edu`,
+/// once per matching appservice.
 #[implement(Service)]
 // Stream::filter names one future type independent of the item borrow, which
 // an async closure's future would capture.
@@ -300,17 +304,15 @@ where
 	F: Fn(&mut dyn Write) -> Result + Send + 'a,
 	&'a F: Send + Sync,
 {
-	self.services
-		.appservice
-		.read()
-		.await
-		.values()
+	let registrations = self.services.appservice.read().await;
+	// fn pointer: a closure fails the future's Send check ("FnOnce is not general enough")
+	let receives_ephemeral: fn(&&RegistrationInfo) -> bool =
+		|appservice| appservice.registration.receive_ephemeral;
+
+	receivers(&registrations)
+		.filter(receives_ephemeral)
 		.stream()
 		.filter(|&appservice| async move {
-			if !appservice.registration.receive_ephemeral {
-				return false;
-			}
-
 			if appservice.rooms.is_match(room_id.as_str()) {
 				return true;
 			}
@@ -409,12 +411,13 @@ pub fn flush_appservice(&self, appservice_id: String) -> Result {
 	self.dispatch_flush(Destination::Appservice(appservice_id))
 }
 
-/// Wake the sender for a federation peer that has proven reachable.
+/// Wake the sender for a federation peer that has proven reachable through
+/// inbound activity.
 ///
-/// Reachability comes from inbound activity or an operator reset. The flush
-/// resumes a waiting sender generation after its notification floor, or
-/// immediately when peer failure rows existed. The return value reports only
-/// whether those peer rows existed.
+/// The flush resumes a waiting sender generation after its notification floor,
+/// or immediately when peer failure rows were cleared. The return value reports
+/// only whether any were; a retry deadline the peer named and still running
+/// stays.
 #[implement(Service)]
 #[tracing::instrument(
 	level = "debug",
@@ -430,6 +433,39 @@ pub async fn notify_peer_alive(&self, server: &ServerName) -> bool {
 		.note_peer_alive(server)
 		.await;
 
+	self.wake_peer(server, sad);
+
+	sad
+}
+
+/// Clear every peer row of a federation destination on an operator's reset,
+/// then wake its sender as [`notify_peer_alive`] does.
+///
+/// Unlike inbound activity, the reset also drops a retry deadline the peer
+/// named and still running. The return value reports whether any row existed.
+#[implement(Service)]
+#[tracing::instrument(
+	level = "debug",
+	skip(self),
+	fields(
+		%server,
+	),
+)]
+pub async fn reset_peer(&self, server: &ServerName) -> bool {
+	let sad = self.services.federation.reset_peer(server).await;
+
+	self.wake_peer(server, sad);
+
+	sad
+}
+
+/// Flushes a peer's queue at once when its rows were cleared, or when a stalled
+/// sender generation has waited past the sending timeout.
+///
+/// The flush only wakes the sender; a failure to dispatch it is logged and
+/// dropped, so the caller's answer never depends on it.
+#[implement(Service)]
+fn wake_peer(&self, server: &ServerName, sad: bool) {
 	let replay = sad
 		|| self
 			.stalled
@@ -448,8 +484,6 @@ pub async fn notify_peer_alive(&self, server: &ServerName) -> bool {
 			.log_err()
 			.ok();
 	}
-
-	sad
 }
 
 /// Clean up queued sending event data.

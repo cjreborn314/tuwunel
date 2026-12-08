@@ -14,6 +14,7 @@ mod identity_provider_serde;
 pub mod ip_source;
 #[cfg(feature = "jwt_login")]
 mod jwt;
+pub mod livekit;
 pub mod manager;
 pub mod media;
 mod net;
@@ -93,6 +94,7 @@ pub use self::{
 	federation::Federation,
 	http::Http,
 	ip_source::{IpSource, UNIX_SOCKET_PEER},
+	livekit::Livekit,
 	logging::Logging,
 	manager::Manager,
 	media::Media,
@@ -135,6 +137,18 @@ use crate::{
 
 // Later prefixes override earlier ones.
 pub(crate) const ENV_PREFIXES: [&str; 3] = ["CONDUIT_", "CONDUWUIT_", "TUWUNEL_"];
+
+/// Callback path for upstream identity providers, relative to the server's base URL.
+///
+/// The provider's `client_id` follows as one more segment. The default
+/// `callback_url` joins it onto `well_known.client`.
+pub const SSO_CALLBACK_PATH: &str = "_tuwunel/sso/callback";
+
+/// Callback path served before [`SSO_CALLBACK_PATH`], relative to the base URL.
+///
+/// Its route stays mounted while a configured provider still sends users there,
+/// and is removed in 3.0.
+pub const LEGACY_SSO_CALLBACK_PATH: &str = "_matrix/client/unstable/login/sso/callback";
 
 /// Stores the configured localpart for the server's administrative user.
 ///
@@ -203,7 +217,8 @@ pub type ProviderSection<'a> = (&'a str, Cow<'a, StorageProvider>);
 	          identity_provider storage_provider registration_terms smtp cache database runtime \
 	          http network media federation rooms sending authentication directory encryption \
 	          profile registration admin appservice_client client compatibility configuration \
-	          logging presence push read_receipts rendezvous telemetry tracing turn typing",
+	          livekit logging presence push read_receipts rendezvous telemetry tracing turn \
+	          typing",
 	forbidden = "database_restore_backup force_migration"
 )]
 pub struct Config {
@@ -404,6 +419,13 @@ pub struct Config {
 	// external structure; separate section
 	#[serde(default)]
 	pub jwt: JwtConfig,
+
+	/// Configures the native LiveKit transport for MatrixRTC calls.
+	///
+	/// The SFU's URL and API key pair live in the separate `[global.livekit]`
+	/// section. The transport is off until all three are set.
+	#[serde(default)]
+	pub livekit: Livekit,
 
 	/// Configures outbound SMTP email delivery.
 	///
@@ -779,9 +801,17 @@ pub struct WellKnownConfig {
 	pub support_pgp_key: Option<String>,
 
 	/// LiveKit JWT endpoint.
-	/// Required for Element Call / MatrixRTC (MSC4143).
+	///
+	/// The URL of lk-jwt-service, for Element Call / MatrixRTC (MSC4143).
+	/// `[global.livekit]` issues tokens without it, though clients that cannot
+	/// ask this server for a token still need lk-jwt-service.
 	///
 	/// Note: You must also set `client` above to your homeserver URL.
+	///
+	/// Clients receive it as a `livekit` transport, listed last: after any
+	/// `rtc_transports` entries and after the `m.livekit` transport of
+	/// `[global.livekit]`. MSC4143 reads that list as the server's order of
+	/// preference.
 	///
 	/// reloadable: yes
 	/// default: ""
@@ -790,14 +820,23 @@ pub struct WellKnownConfig {
 
 	/// Custom MatrixRTC transports.
 	///
-	/// If you're looking to setup Element Call / MatrixRTC with Livekit,
-	/// you should not use this option and instead set `livekit_url`.
-	/// This is only required if you want to configure a non-livekit MatrixRTC
-	/// transport. There are no known client implementations that support any
-	/// other transport types.
+	/// For a LiveKit SFU, `livekit_url` advertises lk-jwt-service and
+	/// `[global.livekit]` advertises its own transport; add entries here for
+	/// what those two do not cover. A LiveKit entry with only a `url` sends
+	/// clients to this server for their token. With `[global.livekit]` set,
+	/// add a `livekit` entry whose `url` is `livekit.url` for clients that
+	/// ignore `m.livekit`, such as Element Call 0.28.1 and 0.28.2.
 	///
-	/// This option was previously the only way to configure a Livekit
-	/// transport. It has been superseded by `livekit_url`.
+	/// Entries are advertised in the order listed here, ahead of the
+	/// `m.livekit` transport of `[global.livekit]` and the `livekit_url`
+	/// transport, and MSC4143 reads that order as the server's preference.
+	/// With `[global.livekit]` set, startup warns about a LiveKit entry with a
+	/// `url` but no `livekit_service_url` whose `url` is not `livekit.url`:
+	/// clients would ask this server for a token it cannot issue. Each `type`
+	/// must be 1 to 255 characters from `[a-z0-9._-]`, starting with a
+	/// lowercase letter (the Matrix namespaced identifier grammar); an entry
+	/// that breaks this, or is not a table with a string `type`, stops
+	/// startup, and a config reload carrying one is refused.
 	///
 	/// Example:
 	/// ```toml
@@ -806,7 +845,7 @@ pub struct WellKnownConfig {
 	///
 	/// [[global.well_known.rtc_transports]]
 	/// type = "livekit"
-	/// livekit_service_url = "https://livekit.yourdomain.com"
+	/// url = "wss://livekit.yourdomain.com"
 	/// ```
 	///
 	/// reloadable: yes
@@ -1670,9 +1709,9 @@ pub struct SmtpConfig {
 /// empty `client_secret_file`. `issuer_url` is
 /// required except for the `github`, `gitlab` and `google` brands.
 /// Register `well_known.client` followed by
-/// `/_matrix/client/unstable/login/sso/callback/<client_id>` as the redirect
-/// URI at the provider; it is the default `callback_url`, so set that
-/// yourself when `well_known.client` is unset.
+/// `/_tuwunel/sso/callback/<client_id>` as the redirect URI at the provider;
+/// it is the default `callback_url`, so set that yourself when
+/// `well_known.client` is unset. The reverse proxy must forward `/_tuwunel/`.
 ///
 /// Minimal example:
 ///
@@ -1756,11 +1795,17 @@ pub struct IdentityProvider {
 	pub issuer_url: Option<Url>,
 
 	/// The callback URL configured when registering the OAuth application with
-	/// the provider. Tuwunel's callback URL must be strictly formatted exactly
-	/// as instructed. The URL host must point directly at the matrix server and
-	/// use the following path:
-	/// `/_matrix/client/unstable/login/sso/callback/<client_id>` where
-	/// `<client_id>` is the same one configured for this provider above.
+	/// the provider.
+	///
+	/// The URL host must point directly at the matrix server and use the path
+	/// `/_tuwunel/sso/callback/<client_id>`, where `<client_id>` is the one
+	/// configured for this provider above. When unset, it is derived from
+	/// `well_known.client` with that path, which a provider registered with the
+	/// old derived URL rejects until the new one is registered there. A
+	/// `callback_url` naming the legacy path
+	/// `/_matrix/client/unstable/login/sso/callback/<client_id>` keeps working
+	/// until 3.0 with a startup warning. A change takes effect on restart, not
+	/// on reload.
 	pub callback_url: Option<Url>,
 
 	/// When more than one identity_provider has been configured and
@@ -1814,7 +1859,8 @@ pub struct IdentityProvider {
 	/// compute a Matrix UserId for new registrations. Reviewing Tuwunel's
 	/// documentation will be necessary for a complete description in detail. An
 	/// empty array imposes no restriction here, avoiding generated fallbacks as
-	/// much as possible.
+	/// much as possible. Listed claims are tried in a fixed order, not in the
+	/// order given here.
 	///
 	/// For simplicity we reserve a claim called "unique" which can be listed
 	/// alone to ensure *only* generated ID's are used for registrations.
@@ -1832,17 +1878,22 @@ pub struct IdentityProvider {
 
 	/// Whether userinfo claims may grant access to an existing matching account.
 	///
-	/// By default we skip matching users and register the first available
-	/// username, falling back to random characters to avoid conflicts; a trusted
-	/// provider instead finds the first matching user and grants access to it,
-	/// which is how an existing matrix account is associated with a provider and
-	/// also how one can be hijacked. A trusted provider's `email` claim is also
-	/// bound to a new account when it sends no `email_verified` claim, where an
-	/// untrusted one must mark it verified. Only set this option to true for
-	/// providers you self-host and control, never for public providers such as
-	/// GitHub or GitLab. An existing user can still be associated with an
-	/// untrusted provider, but only with the command '!admin query oauth
-	/// associate'.
+	/// By default we skip a claim naming an existing user and register the first
+	/// available username, falling back to a localpart derived from the provider
+	/// identity. A trusted provider also accepts a claim naming an existing user
+	/// and grants access to that account, which is how an existing matrix account
+	/// is associated with a provider and also how one can be hijacked. Claims are
+	/// still tried in their fixed order, so an earlier claim naming an available
+	/// username registers it instead. It never matches a username that
+	/// `forbidden_usernames` matches or that an appservice reserves, as its
+	/// sender user or within its exclusive user namespace. A trusted provider's
+	/// `email` claim is also bound to a new account when it sends no
+	/// `email_verified` claim, where an untrusted one must mark it verified.
+	/// Only set this option to true for providers you self-host and control,
+	/// never for public providers such as GitHub or GitLab. To associate an
+	/// existing user with an untrusted provider, use the command
+	/// `!admin query oauth associate`; to adopt the provider subjects of a
+	/// migrated database, use `!admin query oauth adopt`.
 	///
 	/// default: false
 	#[serde(default)]
@@ -1855,7 +1906,7 @@ pub struct IdentityProvider {
 	/// to be generated for registration to not be denied with an error.
 	///
 	/// Set this option to false if you operate a private server or a trusted
-	/// identity provider where random UserId's are undesirable; the result of a
+	/// identity provider where generated UserId's are undesirable; the result of a
 	/// misconfiguration or other issue where an error is warranted.
 	///
 	/// This option should be set to true for public servers or some users may
@@ -2509,6 +2560,43 @@ pub struct AppService {
 	/// default: false
 	#[serde(default)]
 	pub msc3202_transaction_extensions: bool,
+
+	/// Scopes the application service requests, as part of MSC4502.
+	///
+	/// The registration-file key is `io.element.msc4502.scopes`; this
+	/// inline-config key is `scopes`. The one known scope,
+	/// `urn:matrix:client:io.element.msc4502:rooms:is_joined`, lets the
+	/// appservice ask whether any user or server is joined to a room. An
+	/// unknown scope grants nothing and is logged as a warning at startup.
+	///
+	/// default: []
+	#[serde(default)]
+	pub scopes: Vec<String>,
+
+	/// The path prefix the application service claims for proxied requests,
+	/// as part of MSC4512.
+	///
+	/// The registration-file key is `io.element.msc4512.proxy_prefix`; this
+	/// inline-config key is `proxy_prefix`. Authenticated requests under
+	/// `/_matrix/client/<version>/<prefix>` and
+	/// `/_matrix/federation/<version>/<prefix>` are forwarded to `proxy_url`,
+	/// and the appservice may send federation requests under the prefix
+	/// through the MSC4512 `fed_proxy` endpoint. The one allowed prefix is
+	/// `rtc/livekit`. Give it together with `proxy_url`; an invalid claim, or
+	/// one another appservice holds, is ignored with a warning at startup.
+	///
+	/// example: "rtc/livekit"
+	pub proxy_prefix: Option<String>,
+
+	/// The URL proxied requests under `proxy_prefix` are forwarded to, as part
+	/// of MSC4512.
+	///
+	/// The registration-file key is `io.element.msc4512.proxy_url`; this
+	/// inline-config key is `proxy_url`. It takes the forms `url` takes,
+	/// `unix:///absolute/path.sock` included.
+	///
+	/// example: "http://lk-jwt-service:8080"
+	pub proxy_url: Option<String>,
 }
 
 impl From<AppService> for ruma::api::appservice::Registration {
@@ -2536,6 +2624,9 @@ impl From<AppService> for ruma::api::appservice::Registration {
 				rooms: conf.rooms.into_iter().map(Into::into).collect(),
 			},
 			keys_claims: false,
+			scopes: conf.scopes,
+			proxy_prefix: conf.proxy_prefix,
+			proxy_url: conf.proxy_url,
 		}
 	}
 }
@@ -2806,6 +2897,68 @@ pub fn lists_identity_providers(&self) -> bool {
 		.sso_custom_providers_page
 		.is_false()
 		&& !self.authentication.login.single_sso
+}
+
+/// Returns whether the legacy callback route for identity providers is mounted.
+///
+/// A provider whose `callback_url` names the legacy path still sends users
+/// there, and so does one returning users to the redirect URI it has
+/// registered. The router reads this once at startup.
+#[implement(Config)]
+#[must_use]
+pub fn mounts_legacy_sso_callback(&self) -> bool {
+	self.identity_provider.values().any(|provider| {
+		self.uses_registered_callback(provider) || provider.pins_legacy_callback()
+	})
+}
+
+/// Returns whether a provider returns users to the redirect URI it has registered.
+///
+/// With neither `callback_url` nor `well_known.client` set, sign-in sends the
+/// provider no `redirect_uri`, so the provider picks the URI itself.
+#[implement(Config)]
+#[inline]
+#[must_use]
+pub fn uses_registered_callback(&self, provider: &IdentityProvider) -> bool {
+	provider.callback_url.is_none() && self.well_known.client.is_none()
+}
+
+/// Returns whether the provider's `callback_url` names the legacy callback path.
+///
+/// A path prefix ahead of the legacy segments still counts, since a reverse
+/// proxy strips it before the request reaches the legacy route.
+#[implement(IdentityProvider)]
+#[must_use]
+pub fn pins_legacy_callback(&self) -> bool {
+	self.callback_url
+		.as_ref()
+		.and_then(legacy_callback_parts)
+		.is_some()
+}
+
+/// Returns the replacement for a `callback_url` naming the legacy callback path.
+///
+/// The replacement keeps the host, any path prefix ahead of the legacy
+/// segments, and the provider segment after them. `None` means the provider has
+/// no `callback_url` or it names another path.
+#[implement(IdentityProvider)]
+#[must_use]
+pub fn moved_callback_url(&self) -> Option<Url> {
+	let url = self.callback_url.as_ref()?;
+	let (base, client_id) = legacy_callback_parts(url)?;
+
+	url.join(&format!("{base}{SSO_CALLBACK_PATH}/{client_id}"))
+		.ok()
+}
+
+/// Splits a legacy callback URL's path into its prefix and provider segment.
+fn legacy_callback_parts(url: &Url) -> Option<(&str, &str)> {
+	let (prefix, client_id) = url.path().rsplit_once('/')?;
+	let base = prefix
+		.strip_suffix(LEGACY_SSO_CALLBACK_PATH)
+		.filter(|base| base.ends_with('/'))?;
+
+	Some((base, client_id))
 }
 
 /// Returns whether new accounts may be registered with a password.

@@ -29,7 +29,7 @@ underlying OAuth behavior.
 |---|---|
 | MSC3861 | Next-generation auth for Matrix, the umbrella proposal |
 | MSC2964 | OAuth 2.0 authorization-code and refresh-token grants |
-| MSC2965 | Authorization server metadata discovery and the `auth_issuer` endpoint |
+| MSC2965 | Authorization server metadata discovery (`auth_metadata`) |
 | MSC2966 | Dynamic client registration |
 | MSC2967 | OAuth 2.0 API and device scopes for Matrix |
 | MSC3824 | OIDC-aware client hint (`oidc_aware_preferred`) |
@@ -76,8 +76,8 @@ OIDC server (Next-gen auth) requires `well_known.client` to be configured.
 For an interactive (browser) client, the authorization-code grant runs like
 this:
 
-1. The client discovers the issuer via `/_matrix/client/v1/auth_issuer`, then
-   fetches the metadata document to learn every endpoint URL.
+1. The client fetches the metadata document from
+   `/_matrix/client/v1/auth_metadata` to learn the issuer and every endpoint URL.
 2. The client (registering itself first if needed, see
    [Dynamic client registration](#dynamic-client-registration)) sends the user
    to `GET /_tuwunel/oidc/authorize` with a PKCE `code_challenge`.
@@ -109,8 +109,7 @@ See [Native authentication](#native-authentication).
 | Endpoint | Description |
 |---|---|
 | `GET /.well-known/openid-configuration` | OIDC discovery document (RFC 8414) |
-| `GET /_matrix/client/v1/auth_issuer` | Matrix auth issuer discovery (MSC2965) |
-| `GET /_matrix/client/v1/auth_metadata` | Authorization server metadata |
+| `GET /_matrix/client/v1/auth_metadata` | Authorization server metadata (MSC2965) |
 | `GET /_matrix/client/unstable/org.matrix.msc2965/auth_issuer` | Unstable issuer endpoint |
 | `GET /_matrix/client/unstable/org.matrix.msc2965/auth_metadata` | Unstable metadata endpoint |
 
@@ -161,10 +160,14 @@ constrained device), Tuwunel supports the device grant. The flow:
    user code, an `expires_in`, and a polling `interval`.
 2. The device shows the user the `user_code` and asks them to visit the
    verification URI on another device (phone or laptop).
-3. The user opens the page, enters the code (which is then verified against the
-   upstream identity provider as in any other login), and approves the request
+3. The user opens the page and enters the code, unless the link already
+   includes it. With `native_auth` enabled, they sign in on the built-in login
+   page. Otherwise, they sign in through the identity provider. A browser
+   already signed in to the built-in login page skips the password (see
+   [QR code login](qr-login.md#approving-from-a-signed-in-browser)).
+4. Tuwunel checks the code after sign-in. The user then approves the request
    on the consent page.
-4. Meanwhile the device polls `POST /_tuwunel/oidc/token` with
+5. Meanwhile the device polls `POST /_tuwunel/oidc/token` with
    `grant_type=urn:ietf:params:oauth:grant-type:device_code` and its
    `device_code`. Until the user approves, the token endpoint answers
    `authorization_pending`; once approved it returns the tokens.
@@ -373,8 +376,14 @@ for users authenticated through the OIDC server. From it a user can:
 
 - View their active OIDC sessions and see which client and identity provider
   each belongs to
-- End individual sessions
+- Sort their sessions by name, device ID, IP address, or last activity
+- End individual sessions, or select several and end them together
 - Edit their profile
+
+To end several sessions together, confirm your selection within
+`login_token_ttl` (two minutes by default) of signing in to the
+account-management page. If that time has passed, sign in again and select the
+sessions again.
 
 The page URL is advertised to clients as `account_management_uri` in the
 authorization server metadata (MSC4191).

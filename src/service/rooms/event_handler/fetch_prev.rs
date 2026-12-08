@@ -6,7 +6,7 @@ use futures::{
 };
 use ruma::{
 	CanonicalJsonObject, CanonicalJsonValue, EventId, MilliSecondsSinceUnixEpoch, OwnedEventId,
-	RoomId, RoomVersionId, ServerName, int, uint,
+	int, uint,
 };
 use serde_json::value::RawValue as RawJsonValue;
 use tokio::time::{Instant, timeout_at};
@@ -24,7 +24,7 @@ use tuwunel_matrix::{
 	room::state::resolution::topological_sort,
 };
 
-use super::handle_prev_pdu::PrevUpgrade;
+use super::eval::Eval;
 use crate::fetcher::{EventWindow, Op, Opts};
 
 pub(super) type Pdus = HashMap<OwnedEventId, (PduEvent, CanonicalJsonObject)>;
@@ -61,15 +61,8 @@ pub(super) struct PrevFetch {
 )]
 pub(super) async fn fetch_prev<'a, Events>(
 	&self,
-	PrevUpgrade {
-		origin,
-		room_id,
-		event_id: incoming_event_id,
-		room_version,
-		recursion_level,
-		first_normal_ts,
-		..
-	}: PrevUpgrade<'_>,
+	eval @ Eval { origin, room_id, .. }: Eval<'_>,
+	first_normal_ts: MilliSecondsSinceUnixEpoch,
 	initial_set: Events,
 ) -> Result<PrevFetch>
 where
@@ -95,15 +88,7 @@ where
 		.unwrap_or(has_gap);
 
 	has_gap
-		.then_async(|| {
-			self.prefetch_missing_events(
-				origin,
-				room_id,
-				incoming_event_id,
-				room_version,
-				recursion_level,
-			)
-		})
+		.then_async(|| self.prefetch_missing_events(eval))
 		.await;
 
 	let mut todo_outlier_stack: FuturesOrdered<_> = initial_set
@@ -124,9 +109,7 @@ where
 		})
 		.map_ok(async |event_id| {
 			let events = once(event_id.as_ref());
-			let auth = self
-				.fetch_auth(origin, room_id, events, room_version, recursion_level)
-				.await;
+			let auth = self.fetch_auth(eval, events).await;
 
 			(event_id, auth)
 		})
@@ -197,13 +180,7 @@ where
 				let prev_prev = prev_prev.to_owned();
 				let fetch = async move {
 					let fetch = self
-						.fetch_auth(
-							origin,
-							room_id,
-							once(prev_prev.as_ref()),
-							room_version,
-							recursion_level,
-						)
+						.fetch_auth(eval, once(prev_prev.as_ref()))
 						.await;
 
 					(prev_prev, fetch)
@@ -296,11 +273,13 @@ where
 #[tracing::instrument(name = "missing", level = "debug", skip_all)]
 async fn prefetch_missing_events(
 	&self,
-	origin: &ServerName,
-	room_id: &RoomId,
-	incoming_event_id: &EventId,
-	room_version: &RoomVersionId,
-	recursion_level: usize,
+	eval @ Eval {
+		origin,
+		room_id,
+		event_id: incoming_event_id,
+		room_version,
+		..
+	}: Eval<'_>,
 ) {
 	let boundary: EventWindow = self
 		.services
@@ -330,9 +309,9 @@ async fn prefetch_missing_events(
 		.into_iter()
 		.stream()
 		.for_each_concurrent(automatic_width(), async |pdu| {
-			self.land_missing_event(origin, room_id, &pdu, room_version, recursion_level)
-				.await
-				.ok();
+			self.land_missing_event(eval, &pdu)
+				.map(Result::ok)
+				.await;
 		})
 		.await;
 }
@@ -343,11 +322,8 @@ async fn prefetch_missing_events(
 #[tracing::instrument(name = "land", level = "trace", skip_all)]
 async fn land_missing_event(
 	&self,
-	origin: &ServerName,
-	room_id: &RoomId,
+	eval @ Eval { room_id, room_version, .. }: Eval<'_>,
 	pdu: &RawJsonValue,
-	room_version: &RoomVersionId,
-	recursion_level: usize,
 ) -> Result {
 	let value: CanonicalJsonObject = serde_json::from_str(pdu.get())
 		.map_err(|e| err!(BadServerResponse("missing-events pdu is not canonical json: {e}")))?;
@@ -362,17 +338,14 @@ async fn land_missing_event(
 		})?;
 
 	let event_id = gen_event_id(&value, room_version)?;
+	let missing = Eval {
+		event_id: &event_id,
+		auth_events_known: false,
+		..eval
+	};
 
 	// cold arm: missing events
-	Box::pin(self.handle_outlier_pdu(
-		origin,
-		room_id,
-		&event_id,
-		value,
-		room_version,
-		recursion_level,
-		false,
-	))
-	.await
-	.map(|_| ())
+	Box::pin(self.handle_outlier_pdu(missing, value))
+		.await
+		.map(|_| ())
 }

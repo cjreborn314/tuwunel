@@ -6,6 +6,12 @@
 )]
 mod client;
 
+#[path = "oidc_completion/browser_session.rs"]
+mod browser_session;
+
+#[path = "oidc_completion/session_selection.rs"]
+mod session_selection;
+
 use std::{iter::once, net::TcpListener, time::Duration};
 
 use futures::{
@@ -14,7 +20,7 @@ use futures::{
 };
 use reqwest::{
 	Client, Response, StatusCode, Url,
-	header::{HeaderName, HeaderValue},
+	header::{HeaderName, HeaderValue, SET_COOKIE},
 	redirect::Policy,
 };
 use serde_json::{Value, from_value, json};
@@ -24,7 +30,10 @@ use tuwunel::{Args, Runtime, Server, async_run, async_start, async_stop};
 use tuwunel_core::{Config, Result, ruma::UserId};
 use tuwunel_service::{Services, oauth::server::AuthRequest, users::Register};
 
-use self::client::wait_until_ready;
+use self::{
+	browser_session::browser_session, client::wait_until_ready,
+	session_selection::session_selection,
+};
 
 struct Case<'a> {
 	redirect: &'a str,
@@ -136,6 +145,8 @@ async fn exercise(services: &Services, base: &str) -> Result {
 	concurrent_authorization_code_exchange_is_single_use(services, &client, base, &user).await?;
 	stale_refusal_burns_token(services, &client, base).await?;
 	account_state(services, &client, base, &user).await?;
+	session_selection(services, &client, base, &user).await?;
+	browser_session(services, base, &user).await?;
 
 	for (redirect, native, waived, automatic) in [
 		("https://trusted.example/callback?existing=a%26b", false, true, true),
@@ -762,6 +773,11 @@ async fn check_local_resubmission(services: &Services, client: &Client, base: &s
 		"a resubmitted local form still completes"
 	);
 
+	assert!(
+		resubmitted.headers().contains_key(SET_COOKIE),
+		"a local sign-in starts a browser session"
+	);
+
 	let late_selection = select_provider(client, base, &req_id, "first-idp").await?;
 
 	assert!(late_selection.status().is_client_error());
@@ -807,6 +823,11 @@ async fn check_registration_claim(services: &Services, client: &Client, base: &s
 		submit_registration(client, base, &req_id, username, REGISTRATION_TOKEN).await?;
 
 	assert_eq!(registered.status(), StatusCode::SEE_OTHER);
+	assert!(
+		registered.headers().contains_key(SET_COOKIE),
+		"a native registration starts a browser session"
+	);
+
 	assert!(services.users.exists(&user).await);
 
 	let claimed = peek_request(services, &req_id).await?;

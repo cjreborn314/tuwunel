@@ -38,7 +38,7 @@ use tuwunel_service::{
 };
 
 use super::visibility_filter;
-use crate::Ruma;
+use crate::{Ruma, utils::is_ignored_sender};
 
 /// Shared inputs for [`get_messages`], the pagination core behind both the
 /// client-server `/messages` route and the admin room-messages endpoint.
@@ -333,7 +333,7 @@ async fn get_member_event(
 	services
 		.state_accessor
 		.room_state_get(room_id, &StateEventType::RoomMember, user_id.as_str())
-		.map_ok(|event| event.without_private_unless_sender(Some(sender_user)))
+		.map_ok(|event| event.served_unfolded_to(Some(sender_user)))
 		.map_ok(Event::into_format)
 		.await
 		.ok()
@@ -414,22 +414,18 @@ where
 		return true;
 	}
 
-	if IGNORED_MESSAGE_TYPES
-		.binary_search(event.kind())
-		.is_err()
+	// MSC4480: an ignored sender's sticky event is never delivered, whatever its type.
+	let sticky = event.sticky().is_some() && event.state_key().is_none();
+
+	if !sticky
+		&& IGNORED_MESSAGE_TYPES
+			.binary_search(event.kind())
+			.is_err()
 	{
 		return false;
 	}
 
-	let ignored_server = services
-		.config
-		.is_forbidden_remote_server_name(event.sender().server_name());
-
-	ignored_server
-		|| services
-			.users
-			.user_is_ignored(event.sender(), user_id)
-			.await
+	is_ignored_sender(services, event.sender(), user_id).await
 }
 
 #[inline]

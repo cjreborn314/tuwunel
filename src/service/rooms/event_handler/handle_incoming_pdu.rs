@@ -1,6 +1,7 @@
 use futures::{FutureExt, TryFutureExt, TryStreamExt, future::try_join4};
 use ruma::{
-	CanonicalJsonObject, CanonicalJsonValue, EventId, OwnedEventId, RoomId, ServerName, UserId,
+	CanonicalJsonObject, CanonicalJsonValue, EventId, MilliSecondsSinceUnixEpoch, OwnedEventId,
+	RoomId, ServerName, UserId,
 	events::{
 		AnyStrippedStateEvent, StateEventType,
 		room::member::{MembershipState, RoomMemberEventContent},
@@ -14,28 +15,48 @@ use tuwunel_core::{
 	trace,
 	utils::{
 		BoolExt,
-		future::ReadyEqExt,
+		future::{ExtExt, ReadyEqExt, TryExtExt},
 		result::NotFound,
 		stream::{IterStream, TryBroadbandExt, TryReadyExt},
+		time::now_millis,
 	},
 	warn,
 };
 use tuwunel_matrix::{
-	Event, PduCount, PduEvent, pdu::MAX_PREV_EVENTS, room_version::from_create_event,
+	Event, PduCount, PduEvent,
+	pdu::{MAX_PREV_EVENTS, Unsigned},
+	room_version::from_create_event,
 };
 
 use super::{
 	backoff::{Context, Disposition, Suppression, UPGRADE_RETRY},
+	eval::Eval,
 	fetch_prev::{Pdus, PrevFetch},
-	handle_prev_pdu::PrevUpgrade,
 	prev_walk::PrevWalk,
 	room_version_of,
 };
 use crate::rooms::{state_cache::MembershipUpdate, timeline::RawPduId};
 
+#[cfg(test)]
+mod tests;
+
 type PrevSplit = SmallVec<[OwnedEventId; MAX_PREV_EVENTS]>;
 
-type Handled = Option<(RawPduId, bool)>;
+pub(super) type Handled = Option<(RawPduId, bool)>;
+
+/// An event one of the receive entries let into its room.
+///
+/// The entry has already applied the gates it owns and read the room's create
+/// event; `unsigned` is set only for an event this server built.
+struct Admitted<'a> {
+	origin: &'a ServerName,
+	room_id: &'a RoomId,
+	event_id: &'a EventId,
+	pdu: CanonicalJsonObject,
+	create_event: Option<PduEvent>,
+	unsigned: Option<Unsigned>,
+	is_timeline_event: bool,
+}
 
 /// Handle a PDU a peer pushed to this server in a federation transaction.
 ///
@@ -130,8 +151,7 @@ pub async fn handle_incoming_pdu<'a>(
 	is_timeline_event: bool,
 ) -> Result<Handled> {
 	// 1. Skip the PDU if we already have it as a timeline event
-	if let Ok(pdu_id) = self.services.timeline.get_pdu_id(event_id).await {
-		debug!(?pdu_id, "Exists.");
+	if let Some(pdu_id) = self.accepted(event_id).await {
 		return Ok(Some((pdu_id, false)));
 	}
 
@@ -143,22 +163,13 @@ pub async fn handle_incoming_pdu<'a>(
 
 	let origin_acl_check = self.acl_check(origin, room_id);
 
-	let sender: &UserId = pdu
-		.get("sender")
-		.try_into()
-		.map_err(|e| err!(Request(InvalidParam("PDU does not have a valid sender key: {e}"))))?;
-
+	let sender = sender(&pdu)?;
 	let sender_acl_check = sender
 		.server_name()
 		.ne(origin)
 		.then_async(|| self.acl_check(sender.server_name(), room_id));
 
-	// Absent when the room's state was never stored or was deleted.
-	let create_event = self
-		.services
-		.state_accessor
-		.room_state_get(room_id, &StateEventType::RoomCreate, "")
-		.map(|result| Ok(result.ok()));
+	let create_event = self.room_create_event(room_id);
 
 	let (is_disabled, (), (), create_event) = try_join4(
 		is_disabled,
@@ -172,15 +183,129 @@ pub async fn handle_incoming_pdu<'a>(
 		return Err!(Request(Forbidden("Federation of this room is disabled by this server.")));
 	}
 
+	self.handle_admitted(Admitted {
+		origin,
+		room_id,
+		event_id,
+		pdu,
+		create_event,
+		unsigned: None,
+		is_timeline_event,
+	})
+	.await
+}
+
+/// Handle an event this server built once a federation handshake completed it.
+///
+/// The event enters under this server's name and must have one of its users as
+/// sender. It skips the disabled-room and origin ACL gates, which refuse peers,
+/// so an invite the invitee's server has countersigned is not refused after
+/// that server accepted it. The unsigned data the event was built with, which
+/// the receive path otherwise drops, is restored before it is appended.
+///
+/// It runs under the room's federation mutex, as a peer's event does. For an
+/// event already in the timeline it returns the existing row before writing
+/// anything, since a retried send can rebuild the same event while the first
+/// still waits on the peer; the retry's acceptance then stores no second copy.
+/// The caller holds neither that mutex nor the room's state lock.
+#[implement(super::Service)]
+// size firewall
+#[async_noinline]
+#[tracing::instrument(
+	name = "local_pdu",
+	level = "debug",
+	skip_all,
+	fields(
+		%room_id,
+		%event_id,
+	),
+	ret(level = "debug"),
+)]
+pub(crate) async fn handle_local_pdu<'a>(
+	&'a self,
+	room_id: &'a RoomId,
+	event_id: &'a EventId,
+	pdu: CanonicalJsonObject,
+	unsigned: Option<Unsigned>,
+) -> Result<Handled> {
+	let origin = self.services.globals.server_name();
+
+	if sender(&pdu)?.server_name() != origin {
+		return Err!(Request(Forbidden("A local PDU must be sent by a user of this server.")));
+	}
+
+	let _federation = self.mutex_federation.lock(room_id).await;
+
+	if let Some(pdu_id) = self.accepted(event_id).await {
+		return Ok(Some((pdu_id, false)));
+	}
+
+	let create_event = self.room_create_event(room_id).await?;
+
+	self.handle_admitted(Admitted {
+		origin,
+		room_id,
+		event_id,
+		pdu,
+		create_event,
+		unsigned,
+		is_timeline_event: true,
+	})
+	.await
+}
+
+/// The timeline row of an event this server already accepted.
+///
+/// Such an event needs no handling, so each receive entry returns this row
+/// before it writes anything.
+#[implement(super::Service)]
+async fn accepted(&self, event_id: &EventId) -> Option<RawPduId> {
+	self.services
+		.timeline
+		.get_pdu_id(event_id)
+		.inspect_ok(|pdu_id| debug!(?pdu_id, "Exists."))
+		.ok()
+		.await
+}
+
+/// Check an admitted event as an outlier and, for a timeline event, fetch the
+/// prev events it is missing and append it.
+///
+/// An absent create event means the room is unknown here, which is a not-found
+/// error. An event this server built gets its unsigned data back once the
+/// outlier step has dropped it, so the stored and appended forms both carry it.
+#[implement(super::Service)]
+// size firewall
+#[async_noinline]
+async fn handle_admitted<'a>(
+	&'a self,
+	Admitted {
+		origin,
+		room_id,
+		event_id,
+		pdu,
+		create_event,
+		unsigned,
+		is_timeline_event,
+	}: Admitted<'a>,
+) -> Result<Handled> {
 	let create_event =
 		create_event.ok_or_else(|| err!(Request(NotFound("Room is unknown to this server"))))?;
 
 	let room_version = from_create_event(&create_event)?;
-	let recursion_level = 0;
+	let eval = Eval {
+		origin,
+		room_id,
+		event_id,
+		room_version: &room_version,
+		create_event_id: create_event.event_id(),
+		recursion_level: 0,
+		auth_events_known: false,
+	};
 
-	let (incoming_pdu, pdu) = self
-		.handle_outlier_pdu(origin, room_id, event_id, pdu, &room_version, recursion_level, false)
-		.await?;
+	let (incoming_pdu, pdu) = self.handle_outlier_pdu(eval, pdu).await?;
+
+	let (incoming_pdu, pdu) = incoming_pdu.with_built_unsigned(pdu, unsigned)?;
 
 	// 8. if not timeline event: stop
 	if !is_timeline_event {
@@ -207,7 +332,10 @@ pub async fn handle_incoming_pdu<'a>(
 		.await;
 
 	// An application service can backdate an event at the tip of the DAG.
-	if gapped && incoming_pdu.origin_server_ts() < first_normal_ts {
+	let old = gapped && incoming_pdu.origin_server_ts() < first_normal_ts;
+
+	// MSC4354: a resident server pushes a joiner sticky events older than its join.
+	if old && incoming_pdu.sticky_until(now_millis()).is_none() {
 		debug!(
 			origin_server_ts = ?incoming_pdu.origin_server_ts(),
 			?first_normal_ts,
@@ -219,19 +347,8 @@ pub async fn handle_incoming_pdu<'a>(
 
 	self.prev_walk.enter(gapped);
 
-	let create_event_id = create_event.event_id();
-	let upgrade = PrevUpgrade {
-		origin,
-		room_id,
-		event_id,
-		room_version: &room_version,
-		recursion_level,
-		first_normal_ts,
-		create_event_id,
-	};
-
 	// Start before the first await so a dropped future still settles the gapped count.
-	let pass = gapped.then(|| PrevWalk::start(self, &upgrade));
+	let pass = gapped.then(|| PrevWalk::start(self, &eval));
 
 	let standing = gapped
 		.then_async(|| self.is_suppressed(Context::Incoming, event_id, UPGRADE_RETRY))
@@ -250,7 +367,7 @@ pub async fn handle_incoming_pdu<'a>(
 	// 9. Fetch any missing prev events doing all checks listed here starting at 1.
 	//    These are timeline events
 	let fetch = self
-		.fetch_prev(upgrade, incoming_pdu.prev_events())
+		.fetch_prev(eval, first_normal_ts, incoming_pdu.prev_events())
 		.await;
 
 	let stopping = self.services.server.is_stopping();
@@ -262,10 +379,10 @@ pub async fn handle_incoming_pdu<'a>(
 	let PrevFetch { sorted, pdus, .. } = fetch;
 
 	let (handled, upgraded) = self
-		.handle_prev_events(upgrade, sorted, pdus)
-		.boxed() // size firewall
+		.handle_prev_events(eval, first_normal_ts, sorted, pdus)
+		.debug_boxed() // size firewall
 		.and_then(|upgraded| {
-			self.upgrade_outlier_to_timeline_pdu(upgrade, incoming_pdu, pdu)
+			self.upgrade_outlier_to_timeline_pdu(eval, incoming_pdu, pdu)
 				.boxed() // size firewall
 				.map(move |handled| Ok((handled, upgraded)))
 		})
@@ -282,6 +399,48 @@ pub async fn handle_incoming_pdu<'a>(
 		.await;
 
 	handled
+}
+
+fn sender(pdu: &CanonicalJsonObject) -> Result<&UserId> {
+	pdu.get("sender")
+		.try_into()
+		.map_err(|e| err!(Request(InvalidParam("PDU does not have a valid sender key: {e}"))))
+}
+
+/// The room's create event, absent when its state was never stored or was
+/// deleted.
+///
+/// Only a missing record reads as absent; any other read error is returned
+/// rather than taken for an unknown room. The create's ID anchors every event
+/// admitted to the room, so a stored create naming another ID than the room's
+/// state does is a storage error.
+#[implement(super::Service)]
+async fn room_create_event(&self, room_id: &RoomId) -> Result<Option<PduEvent>> {
+	let Some(create_id) = self
+		.services
+		.state_accessor
+		.room_state_get_id(room_id, &StateEventType::RoomCreate, "")
+		.map(NotFound::present)
+		.await?
+	else {
+		return Ok(None);
+	};
+
+	let Some(create) = self
+		.services
+		.timeline
+		.get_pdu(&create_id)
+		.map(NotFound::present)
+		.await?
+	else {
+		return Ok(None);
+	};
+
+	if create.event_id() != create_id {
+		return Err!(Database("The create event {create_id} of {room_id} names another ID."));
+	}
+
+	Ok(Some(create))
 }
 
 /// Apply a federated leave that rescinds an out-of-band invite for a local
@@ -460,7 +619,8 @@ fn authenticates_invite(pdu: &CanonicalJsonObject, invite_event: &EventId) -> bo
 #[implement(super::Service)]
 async fn handle_prev_events(
 	&self,
-	upgrade: PrevUpgrade<'_>,
+	eval: Eval<'_>,
+	first_normal_ts: MilliSecondsSinceUnixEpoch,
 	sorted_prev_events: Vec<OwnedEventId>,
 	mut pdus: Pdus, // HashMap::remove takes &mut self
 ) -> Result<usize> {
@@ -493,11 +653,11 @@ async fn handle_prev_events(
 		.try_stream()
 		.map_ok(|prev_id| (pdus.remove(&prev_id), prev_id))
 		.broadn_and_then(concurrency, async |(info, prev_id)| {
-			self.upgrade_prev_event(upgrade, info, &prev_id)
+			self.upgrade_prev_event(eval, first_normal_ts, info, &prev_id)
 				.await
 		})
 		.ready_try_fold(0, tally_upgraded)
-		.boxed() // size firewall
+		.debug_boxed() // size firewall
 		.await?;
 
 	// Walk interior events forward so each parent commits before its children.
@@ -506,11 +666,11 @@ async fn handle_prev_events(
 		.try_stream()
 		.map_ok(|prev_id| (pdus.remove(&prev_id), prev_id))
 		.and_then(async |(info, prev_id)| {
-			self.upgrade_prev_event(upgrade, info, &prev_id)
+			self.upgrade_prev_event(eval, first_normal_ts, info, &prev_id)
 				.await
 		})
 		.ready_try_fold(upgraded, tally_upgraded)
-		.boxed() // size firewall
+		.debug_boxed() // size firewall
 		.await
 }
 
@@ -523,15 +683,19 @@ async fn handle_prev_events(
 #[implement(super::Service)]
 async fn upgrade_prev_event(
 	&self,
-	upgrade: PrevUpgrade<'_>,
+	eval: Eval<'_>,
+	first_normal_ts: MilliSecondsSinceUnixEpoch,
 	info: Option<(PduEvent, CanonicalJsonObject)>,
 	prev_id: &EventId,
 ) -> Result<Handled> {
 	self.services.server.check_running()?;
 
-	let PrevUpgrade { room_id, event_id, .. } = upgrade;
+	let Eval { room_id, event_id, .. } = eval;
+	let handled = self
+		.handle_prev_pdu(eval, first_normal_ts, info, prev_id)
+		.await;
 
-	match self.handle_prev_pdu(upgrade, info, prev_id).await {
+	match handled {
 		| Err(error) if error.is_interrupted() || self.services.server.is_stopping() => {
 			debug!(?prev_id, ?event_id, ?room_id, %error, "Prev event processing interrupted.");
 

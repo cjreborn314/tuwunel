@@ -21,7 +21,7 @@ use ruma::{
 	EventId, MilliSecondsSinceUnixEpoch, OwnedEventId, OwnedRoomId, OwnedUserId, UserId,
 	api::{
 		client::delayed_events::get_delayed_event::v1::Finalized,
-		error::{ErrorKind, LimitExceededErrorData, RetryAfter, StandardErrorBody},
+		error::{ErrorKind, LimitExceededErrorData, RetryAfter},
 	},
 	events::TimelineEventType,
 };
@@ -42,10 +42,12 @@ use tuwunel_core::{
 use tuwunel_database::{Deserialized, Ignore, Interfix, Json, Map};
 use tuwunel_matrix::{
 	StateKey,
+	event::Sticky,
 	pdu::{Content, DELAY_ID, PduBuilder},
 };
 
 use crate::{
+	membership::RemoteInvite,
 	service::make_name,
 	transaction_ids::{RoomScope, RoomTxn},
 };
@@ -127,6 +129,12 @@ pub struct Event {
 	/// The outcome of a finalised event, absent while it is scheduled.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub finalised: Option<Finalized>,
+
+	/// The MSC4354 sticky duration the event is sent with, bounded to an hour.
+	///
+	/// Stickiness starts when the event is sent, not when it was scheduled.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub sticky_duration_ms: Option<u64>,
 }
 
 /// The limits a client is told about and held to.
@@ -149,6 +157,9 @@ const DELAY_ID_LEN: usize = 32;
 const SEND_WIDTH: usize = 8;
 
 const MAX_WAIT: Duration = Duration::from_mins(1);
+
+// How long a remote invite may hold a send slot awaiting its countersignature.
+const INVITE_ANSWER_WITHIN: Duration = Duration::from_secs(30);
 
 #[async_trait]
 impl crate::Service for Service {
@@ -279,6 +290,25 @@ pub async fn get(&self, delay_id: &str, owner: Option<&UserId>) -> Result<Event>
 		.ok()
 		.filter(|event| owner.is_none_or(|owner| owner == event.user_id))
 		.ok_or_else(|| err!(Request(NotFound("No delayed event with this ID."))))
+}
+
+/// Reads a scheduled or finalised event, restricted to `owner`'s events when
+/// one is given.
+///
+/// Unlike [`Service::get`], a storage or decoding fault is an error rather
+/// than a missing event, for a caller that must not take a fault for the
+/// event's end.
+#[implement(Service)]
+#[tracing::instrument(level = "trace", skip_all)]
+pub async fn find(&self, delay_id: &str, owner: Option<&UserId>) -> Result<Option<Event>> {
+	let event = match self.get_event(delay_id).await.present()? {
+		| Some(event) => Some(event),
+		| None => read_event(&self.db.delayid_finalised, delay_id)
+			.await
+			.present()?,
+	};
+
+	Ok(event.filter(|event| owner.is_none_or(|owner| owner == event.user_id)))
 }
 
 /// Streams the events a user has scheduled, with their `delay_id`s.
@@ -499,9 +529,12 @@ async fn send_and_finalise(&self, delay_id: &str, event: Event) -> Result<OwnedE
 /// Appends an event through the ordinary local send path.
 ///
 /// A suspended sender is refused here, since the suspension may postdate the
-/// scheduling. The event names its delay ID in its unsigned data, which the
-/// serving paths show to its sender alone (MSC4140). Once the event is stored,
-/// the append succeeds even if a later step, such as thread indexing, fails.
+/// scheduling. A member invite to a user on another server goes through the
+/// invite handshake, as an immediate send does, so a refusal from that server,
+/// or no answer within `INVITE_ANSWER_WITHIN`, becomes the outcome. The event
+/// names its delay ID in its unsigned data, which the serving paths show to its
+/// sender alone (MSC4140). Once the event is stored, the append succeeds even
+/// if a later step, such as thread indexing, fails.
 #[implement(Service)]
 #[tracing::instrument(level = "debug", skip_all)]
 async fn append(&self, delay_id: &str, event: &Event) -> Result<OwnedEventId> {
@@ -518,20 +551,46 @@ async fn append(&self, delay_id: &str, event: &Event) -> Result<OwnedEventId> {
 		state_key: event.state_key.clone(),
 		redacts: event.redacts.clone(),
 		timestamp: event.timestamp,
+		sticky: event.sticky(),
 	};
 
 	let state_lock = self.services.state.mutex.lock(room_id).await;
-	let (event_id, appended) = self
-		.services
-		.timeline
-		.build_and_store_pdu(pdu, user_id, room_id, &state_lock)
-		.await?;
+	let (event_id, appended) = match self.services.membership.remote_invitee(&pdu) {
+		| Some(invitee) =>
+			self.services
+				.membership
+				.federate_invite(RemoteInvite {
+					sender: user_id,
+					invitee: &invitee,
+					room_id,
+					invite: pdu,
+					state_lock,
+					answer_within: Some(INVITE_ANSWER_WITHIN),
+				})
+				.await?,
+		| None =>
+			self.services
+				.timeline
+				.build_and_store_pdu(pdu, user_id, room_id, &state_lock)
+				.await?,
+	};
 
 	appended
 		.inspect_err(|e| log_send_error(delay_id, user_id, e, Some(&event_id)))
 		.ok();
 
 	Ok(event_id)
+}
+
+/// The MSC4354 sticky object the event is sent with.
+///
+/// Only the requested duration is stored, so the object is rebuilt when the
+/// event is sent; an event stored without one is not sticky.
+#[implement(Event)]
+#[must_use]
+pub fn sticky(&self) -> Option<Sticky> {
+	self.sticky_duration_ms
+		.map(|duration_ms| Sticky { duration_ms })
 }
 
 /// Logs a failed send, at warning level only when the server is at fault.
@@ -731,15 +790,13 @@ fn conflict(finalised: &Finalized) -> Error {
 
 /// Records a send's outcome with the time it was finalised.
 ///
-/// A failure keeps the error body an ordinary send answers with.
+/// A failure keeps the error body an ordinary send answers with, so a remote's
+/// error the response would withhold stays out of the record as well.
 fn outcome(result: &Result<OwnedEventId>) -> Finalized {
 	let finalized_ts = MilliSecondsSinceUnixEpoch::now();
 
 	match result {
 		| Ok(event_id) => Finalized::Sent { finalized_ts, event_id: event_id.clone() },
-		| Err(e) => Finalized::Error {
-			finalized_ts,
-			error: StandardErrorBody::new(e.kind(), e.sanitized_message()),
-		},
+		| Err(e) => Finalized::Error { finalized_ts, error: e.client_body() },
 	}
 }

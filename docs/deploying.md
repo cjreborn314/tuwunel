@@ -52,9 +52,9 @@ and `-v3-` CPU-optimized variants. Running the wrong one produces an
 variant your CPU supports; `-v2-` or better is recommended for RocksDB's CRC32
 performance.
 
-**Debian and Ubuntu have an apt repository.** Instead of downloading packages by
-hand, add the repository from the [Debian guide](deploying/debian.md) and install
-with `apt install tuwunel`; upgrades then arrive through `apt upgrade`. Installing
+**Debian and Ubuntu have an `apt` repository.** Follow the
+[Debian guide](deploying/debian.md) to add it, then install Tuwunel with
+`apt install tuwunel`. Use `apt upgrade` to install updates. Installing
 the package also adopts an existing conduwuit or Conduit database automatically.
 
 **RocksDB is the only supported database.** SQLite support has been removed. A

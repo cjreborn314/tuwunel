@@ -18,7 +18,7 @@
 
 [![Documentation](https://img.shields.io/badge/documentation%2D_?color=%238A2BE2&style=for-the-badge&logo=mdBook&logoColor=FFFFFF)](https://matrix-construct.github.io/tuwunel/)
 [![Demo Server](https://img.shields.io/badge/demo%20server%2D_?color=%238A2BE2&style=for-the-badge&logo=Element&logoColor=FFFFFF)](https://try.tuwunel.chat)
-[![Support Chat](https://img.shields.io/matrix/tuwunel%3Amatrix.org.svg?color=098A09&style=for-the-badge&label=Support%20Chat&labelColor=8A2BE2&logo=Matrix)](https://matrix.to/#/#tuwunel:grin.hu)
+[![Support Chat](https://img.shields.io/matrix/tuwunel%3Atuwunel.love.svg?server_fqdn=matrix.org&color=098A09&style=for-the-badge&label=Support%20Chat&labelColor=8A2BE2&logo=Matrix)](https://matrix.to/#/#tuwunel:tuwunel.love)
 
 Tuwunel is a featureful [Matrix](https://matrix.org/) homeserver you can use instead of Synapse
 with your favorite [client](https://matrix.org/ecosystem/clients/),
@@ -40,13 +40,14 @@ Switzerland 🇨🇭 where it is currently deployed for citizens.
 - [GHCR](https://github.com/matrix-construct/tuwunel/pkgs/container/tuwunel) or `docker pull ghcr.io/matrix-construct/tuwunel:latest`
 - Static binaries available as [releases](https://github.com/matrix-construct/tuwunel/releases) or [build artifacts](https://github.com/matrix-construct/tuwunel/actions?query=branch%3Amain).
 - Deb and RPM packages available as [releases](https://github.com/matrix-construct/tuwunel/releases) or [build artifacts](https://github.com/matrix-construct/tuwunel/actions?query=branch%3Amain).
-- Apt repository available for Debian and Ubuntu, see the [Debian guide](https://matrix-construct.github.io/tuwunel/deploying/debian.html) for setup.
+- `apt` repository available for Debian and Ubuntu. Follow the [Debian guide](https://matrix-construct.github.io/tuwunel/deploying/debian.html) to set it up.
 - [COPR repository](https://copr.fedorainfracloud.org/coprs/trapacid/tuwunel/) available for Fedora, RHEL and other rpm distros, see the [Red Hat guide](https://matrix-construct.github.io/tuwunel/deploying/redhat.html) for setup.
 - Arch packages available in the AUR as [tuwunel](https://aur.archlinux.org/packages/tuwunel) to build from source, or [tuwunel-bin](https://aur.archlinux.org/packages/tuwunel-bin) for the prebuilt binary.
 - Nix package available as [`matrix-tuwunel`](https://search.nixos.org/packages?query=matrix-tuwunel) and NixOS module available as [`services.matrix-tuwunel`](https://search.nixos.org/options?query=services.matrix-tuwunel).
 - Nix binary cache available at `https://cache.tuwunel.chat`, see the [NixOS guide](https://matrix-construct.github.io/tuwunel/deploying/nixos.html#binary-cache) for setup.
 - Alpine package available as [tuwunel](https://pkgs.alpinelinux.org/package/edge/testing/x86_64/tuwunel).
 - Gentoo ebuild available in Guru as [net-im/tuwunel](https://gitweb.gentoo.org/repo/proj/guru.git/tree/net-im/tuwunel).
+- FreeBSD port available as [net-im/tuwunel](https://www.freshports.org/net-im/tuwunel).
 - Ansible playbook available as [matrix-docker-ansible-deploy](https://github.com/spantaleev/matrix-docker-ansible-deploy/blob/master/docs/configuring-playbook-tuwunel.md).
 
 ### Quick Setup
@@ -96,7 +97,7 @@ jasonzemos@gmail.com.
 ##### 💜 Tuwunel Support Chat 💜
 
 Our official chat is publicly accessible at
-[#tuwunel:matrix.org](https://matrix.to/#/#tuwunel:matrix.org). Project staff are present there to
+[#tuwunel:tuwunel.love](https://matrix.to/#/#tuwunel:tuwunel.love). Project staff are present there to
 offer assistance, and everyone is welcome to ask questions or share their experience running
 Tuwunel.
 

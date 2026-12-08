@@ -10,12 +10,15 @@ use ruma::{
 		filter::FilterDefinition,
 		sync::sync_events::{
 			UnreadNotificationsCount,
-			v3::{Ephemeral, JoinedRoom, RoomAccountData, RoomSummary, StateEvents, Timeline},
+			v3::{
+				Ephemeral, JoinedRoom, RoomAccountData, RoomSummary, StateEvents, Sticky,
+				Timeline,
+			},
 		},
 	},
 	events::{
 		AnyRawAccountDataEvent, AnyRoomAccountDataEvent, AnySyncEphemeralRoomEvent,
-		AnySyncStateEvent, StateEventType,
+		AnySyncStateEvent, AnySyncTimelineEvent, StateEventType,
 		TimelineEventType::*,
 		room::member::{MembershipState, RoomMemberEventContent},
 	},
@@ -46,11 +49,13 @@ use self::notifications::{
 	in_window, send_thread_counts,
 };
 use super::{
-	super::{load_timeline, strip_state_unsigned, timeline_prev_batch},
+	super::{
+		TimelineQuery, TimelineWindow, load_timeline, strip_state_unsigned, timeline_prev_batch,
+	},
 	StateAfter, StateChangeParams, StateChanges,
 	state::{
-		UserMetadata, calculate_state_changes, gather_room_metadata, gather_user_metadata,
-		typings_event_for_user,
+		UserMetadata, UserMetadataParams, calculate_state_changes, gather_room_metadata,
+		gather_user_metadata, typings_event_for_user,
 	},
 };
 use crate::{ignored_filter, is_empty_account_data_event, with_membership};
@@ -64,6 +69,9 @@ pub(super) struct RoomMetadata {
 	pub(super) current_shortstatehash: Option<ShortStateHash>,
 	pub(super) receipt_events: Vec<(OwnedUserId, Raw<AnySyncEphemeralRoomEvent>)>,
 	pub(super) encrypted_room: Option<bool>,
+	pub(super) joined_since_last_sync: bool,
+	pub(super) sticky_pdus: Vec<(PduCount, PduEvent)>,
+	pub(super) now: u64,
 }
 
 struct BuildJoinedRoom {
@@ -73,6 +81,7 @@ struct BuildJoinedRoom {
 	state_events: Vec<Raw<AnySyncStateEvent>>,
 	account_data_events: Vec<Raw<AnyRoomAccountDataEvent>>,
 	room_events: Vec<PduEvent>,
+	sticky_events: Vec<Raw<AnySyncTimelineEvent>>,
 	heroes: Option<Vec<OwnedUserId>>,
 	joined_member_count: Option<u64>,
 	invited_member_count: Option<u64>,
@@ -90,6 +99,7 @@ struct FinalizeJoinedRoom<'a, S, F, W> {
 	filter: &'a FilterDefinition,
 	state_events: S,
 	aggregates: JoinAggregates,
+	sticky_pdus: Vec<(PduCount, PduEvent)>,
 	receipt_events: Vec<(OwnedUserId, Raw<AnySyncEphemeralRoomEvent>)>,
 	heroes: Option<Vec<OwnedUserId>>,
 	joined_member_count: Option<u64>,
@@ -122,6 +132,7 @@ struct FinalizeJoinFlags {
 	limited: bool,
 	joined_since_last_sync: bool,
 	initial: bool,
+	now: u64,
 }
 
 #[tracing::instrument(
@@ -146,12 +157,13 @@ pub(super) async fn load_room(
 	filter: &FilterDefinition,
 ) -> Result<(JoinedRoom, HashSet<OwnedUserId>, HashSet<OwnedUserId>)> {
 	let initial = since == 0;
-	let (timeline_pdus, limited, last_timeline_count) =
+	let window =
 		load_join_timeline(services, sender_user, room_id, since, next_batch, filter).await?;
 
-	let timeline_changed = last_timeline_count.into_unsigned() > since;
+	let timeline_changed = window.last_count.into_unsigned() > since;
+
 	debug_assert!(
-		timeline_pdus.is_empty() || timeline_changed,
+		window.pdus.is_empty() || timeline_changed,
 		"if timeline events, last_timeline_count must be in the since window."
 	);
 
@@ -162,14 +174,17 @@ pub(super) async fn load_room(
 		current_shortstatehash,
 		receipt_events,
 		encrypted_room,
+		joined_since_last_sync,
+		sticky_pdus,
+		now,
 	} = gather_room_metadata(
 		services,
 		sender_user,
 		room_id,
 		since,
 		next_batch,
-		&timeline_pdus,
-		last_timeline_count,
+		&window.pdus,
+		window.last_count,
 		timeline_changed || full_state || initial,
 		state_after,
 	)
@@ -181,20 +196,19 @@ pub(super) async fn load_room(
 		last_notification_read,
 		thread_last_reads,
 		last_privateread_update,
-		joined_since_last_sync,
-	} = gather_user_metadata(
+	} = gather_user_metadata(UserMetadataParams {
 		services,
 		sender_user,
 		sender_device,
 		room_id,
 		filter,
-		&timeline_pdus,
-		&receipt_events,
+		timeline_pdus: &window.pdus,
+		sticky_pdus: &sticky_pdus,
+		receipt_events: &receipt_events,
 		since,
 		initial,
-		timeline_changed,
 		encrypted_room,
-	)
+	})
 	.boxed() // size firewall
 	.await;
 
@@ -222,18 +236,18 @@ pub(super) async fn load_room(
 	)
 	.await?;
 
-	let quiet_round = timeline_pdus.is_empty();
+	let quiet_round = window.pdus.is_empty();
 
 	let joined_sender_member = take_sender_membership_for_join(
 		&mut state_events,
 		sender_user,
 		joined_since_last_sync,
-		quiet_round,
+		quiet_round && window.resume.is_none(),
 		initial,
 	);
 
 	let prev_batch =
-		compute_join_prev_batch(&timeline_pdus, joined_sender_member.as_ref(), since, next_batch);
+		compute_join_prev_batch(&window, joined_sender_member.as_ref(), since, next_batch);
 
 	let in_window = in_window(since, next_batch);
 
@@ -258,7 +272,7 @@ pub(super) async fn load_room(
 		sender_user,
 		room_id,
 		&state_events,
-		timeline_pdus,
+		window.pdus,
 		joined_sender_member,
 		encrypted,
 		initial,
@@ -276,9 +290,10 @@ pub(super) async fn load_room(
 		encrypted,
 		full_state,
 		state_after,
-		limited,
+		limited: window.limited,
 		joined_since_last_sync,
 		initial,
+		now,
 	};
 
 	let finalize = FinalizeJoinedRoom {
@@ -288,6 +303,7 @@ pub(super) async fn load_room(
 		filter,
 		state_events,
 		aggregates,
+		sticky_pdus,
 		receipt_events,
 		heroes,
 		joined_member_count,
@@ -384,12 +400,12 @@ async fn compute_join_state_changes(
 }
 
 fn compute_join_prev_batch(
-	timeline_pdus: &[(PduCount, PduEvent)],
+	window: &TimelineWindow,
 	joined_sender_member: Option<&PduEvent>,
 	since: u64,
 	next_batch: u64,
 ) -> Option<PduCount> {
-	timeline_prev_batch(timeline_pdus, PduCount::Normal(next_batch)).or_else(|| {
+	timeline_prev_batch(&window.pdus, PduCount::Normal(next_batch), window.resume).or_else(|| {
 		joined_sender_member
 			.is_some()
 			.then_some(since)
@@ -442,7 +458,7 @@ async fn load_join_timeline(
 	since: u64,
 	next_batch: u64,
 	filter: &FilterDefinition,
-) -> Result<(Vec<(PduCount, PduEvent)>, bool, PduCount)> {
+) -> Result<TimelineWindow> {
 	let timeline_limit: usize = filter
 		.room
 		.timeline
@@ -452,15 +468,15 @@ async fn load_join_timeline(
 		.unwrap_or(10)
 		.min(100);
 
-	load_timeline(
-		services,
+	let query = TimelineQuery {
 		sender_user,
 		room_id,
-		PduCount::Normal(since),
-		Some(PduCount::Normal(next_batch)),
-		timeline_limit,
-	)
-	.await
+		since: PduCount::Normal(since),
+		next_batch: Some(PduCount::Normal(next_batch)),
+		limit: timeline_limit,
+	};
+
+	load_timeline(services, query).await
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -547,6 +563,7 @@ async fn finalize_joined_room<S, F, W>(
 		filter,
 		state_events,
 		aggregates,
+		sticky_pdus,
 		receipt_events,
 		heroes,
 		joined_member_count,
@@ -582,9 +599,11 @@ where
 		limited,
 		joined_since_last_sync,
 		initial,
+		now,
 	} = flags;
 
 	let want_thread_unread = filter.room.timeline.unread_thread_notifications;
+	let event_fields = filter.event_fields.as_deref();
 
 	let state_events = assemble_join_state_events(
 		services,
@@ -595,8 +614,24 @@ where
 		filter,
 		full_state,
 		state_after,
-	)
-	.await;
+	);
+
+	// MSC4354: the timeline's own copy of a sticky event stands for it.
+	let in_timeline = |pdu: &PduEvent| {
+		room_events
+			.iter()
+			.any(|event| event.event_id().eq(pdu.event_id()))
+	};
+
+	let sticky_events = sticky_pdus
+		.into_iter()
+		.filter(|(_, pdu)| !in_timeline(pdu))
+		.stream()
+		.wide_then(|(_, pdu)| with_membership(services, pdu, sender_user, encrypted))
+		.map(|pdu| trim_event_fields(pdu.into_format_at(now), event_fields))
+		.collect();
+
+	let (state_events, sticky_events) = join(state_events, sticky_events).await;
 
 	let unread_notifications = assemble_unread_notifications(
 		notification_count,
@@ -613,6 +648,7 @@ where
 		state_events,
 		account_data_events,
 		room_events,
+		sticky_events,
 		heroes,
 		joined_member_count,
 		invited_member_count,
@@ -623,7 +659,7 @@ where
 		prev_batch,
 	};
 
-	let joined_room = build_joined_room(args, filter.event_fields.as_deref());
+	let joined_room = build_joined_room(args, event_fields);
 
 	// Initial and busy rounds (no last-reads) send every thread's zero.
 	let send_thread_zero = move |root: &OwnedEventId| {
@@ -669,6 +705,7 @@ fn build_joined_room(args: BuildJoinedRoom, event_fields: Option<&[String]>) -> 
 		state_events,
 		account_data_events,
 		room_events,
+		sticky_events,
 		heroes,
 		joined_member_count,
 		invited_member_count,
@@ -715,6 +752,7 @@ fn build_joined_room(args: BuildJoinedRoom, event_fields: Option<&[String]>) -> 
 		unread_notifications,
 		// The caller adds these once it knows the room is reported.
 		unread_thread_notifications: BTreeMap::new(),
+		sticky: Sticky { events: sticky_events },
 	}
 }
 

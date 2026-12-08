@@ -14,6 +14,7 @@ use std::{
 	fmt::Write,
 	iter::once,
 	ops::Bound::{Excluded, Unbounded},
+	pin::pin,
 	sync::Arc,
 };
 
@@ -56,6 +57,7 @@ use tuwunel_core::{
 	utils::{
 		BoolExt, IterStream, MutexMap, MutexMapGuard, ReadyExt, TryFutureExtExt, TryReadyExt,
 		calculate_hash,
+		future::ExtExt,
 		hash::sha256::Digest,
 		mutex_map::Guard,
 		stream::{TryBroadbandExt, TryIgnore, WidebandExt},
@@ -93,7 +95,8 @@ pub struct Service {
 	///
 	/// Acquire it after federation and before timeline insertion when those
 	/// mutexes share a room. Never acquire the federation mutex while holding
-	/// this guard.
+	/// this guard. A client message send acquires it after the room's send
+	/// mutex.
 	pub mutex: RoomMutexMap,
 	services: Arc<OnceServices>,
 	db: Data,
@@ -213,7 +216,7 @@ pub(crate) async fn prepare_force_state(
 			| TimelineEventType::RoomMember => self.force_member_effects(room_id, &pdu).await,
 			| _ => Ok(()),
 		})
-		.boxed() // size firewall
+		.debug_boxed() // size firewall
 		.await?;
 
 	self.services
@@ -227,7 +230,8 @@ pub(crate) async fn prepare_force_state(
 /// Installs a prepared state snapshot and invalidates its hierarchy summary.
 ///
 /// Preparation and any required timeline append must have succeeded under
-/// the same room state guard before installation.
+/// the same room state guard before installation. Withheld sticky events of
+/// the room are queued to be weighed again.
 #[implement(Service)]
 pub(crate) fn install_force_state(
 	&self,
@@ -237,13 +241,16 @@ pub(crate) fn install_force_state(
 ) {
 	self.set_room_state(room_id, shortstatehash, state_lock);
 	self.services.spaces.cache_evict(room_id);
+	self.services.sticky.state_changed(room_id);
 }
 
 /// Record the membership transition a replayed `m.room.member` event carries.
 ///
 /// A replayed invite is judged by the sender named in its stripped state, so a
-/// local invitee's row has to carry one. An event whose state key or content
-/// does not parse is skipped rather than failing the whole replay.
+/// local invitee's row has to carry one. A leave or ban over a recorded
+/// departure keeps that departure's position, which bounds the user's history
+/// visibility; the leave policy still applies. An event whose state key or
+/// content does not parse is skipped rather than failing the whole replay.
 #[implement(Service)]
 async fn force_member_effects(&self, room_id: &RoomId, pdu: &PduEvent) -> Result {
 	let Some(user_id) = pdu
@@ -258,6 +265,20 @@ async fn force_member_effects(&self, room_id: &RoomId, pdu: &PduEvent) -> Result
 	let Ok(membership_event): Result<RoomMemberEventContent> = pdu.get_content() else {
 		return Ok(());
 	};
+
+	// A failed read is an error, not an absence, so it cannot move the boundary.
+	let departure =
+		matches!(membership_event.membership, MembershipState::Leave | MembershipState::Ban)
+			.then_async(|| {
+				self.services
+					.state_cache
+					.get_left_count(room_id, &user_id)
+					.map(NotFound::optional)
+			})
+			.await
+			.transpose()?
+			.flatten()
+			.map(PduCount::from_unsigned);
 
 	let last_state = membership_event
 		.membership
@@ -287,7 +308,7 @@ async fn force_member_effects(&self, room_id: &RoomId, pdu: &PduEvent) -> Result
 			invite_via: None,
 			update_joined_count: false,
 			replaced_join: None,
-			count: PduCount::Normal(*count),
+			count: departure.unwrap_or(PduCount::Normal(*count)),
 		})
 		.await
 }
@@ -796,18 +817,40 @@ fn unreadable_summary_event(room_id: &RoomId, event_id: &EventId) -> impl Fn(&Er
 
 /// Builds full-PDU invite-state context for a membership event.
 ///
-/// Recommended stored state and the supplied event are formatted for the given
-/// room version as required by MSC4311. A recommended event absent from the
-/// current state is skipped; any other failed lookup, including an event the
-/// state references but storage cannot read as a PDU, is logged and omitted.
-/// The supplied membership event is appended last.
+/// The room's current snapshot supplies the state, as described for
+/// [`Self::summary_pdus_at`].
 #[implement(Service)]
-#[tracing::instrument(skip_all, level = "debug")]
 pub async fn summary_pdus<Pdu: Event>(
 	&self,
 	event: &Pdu,
 	event_json: &CanonicalJsonObject,
 	room_version: &RoomVersionId,
+) -> Vec<Box<RawJsonValue>> {
+	let shortstatehash = self
+		.get_room_shortstatehash(event.room_id())
+		.await;
+
+	self.summary_pdus_at(event, event_json, room_version, shortstatehash)
+		.await
+}
+
+/// Builds full-PDU invite-state context for a membership event from a
+/// snapshot read earlier.
+///
+/// Recommended state from the snapshot and the supplied event are formatted for
+/// the given room version as required by MSC4311. A recommended event absent
+/// from the snapshot is skipped; any other failed lookup, including an
+/// unreadable snapshot or an event the state references but storage cannot read
+/// as a PDU, is logged and omitted. The supplied membership event is appended
+/// last.
+#[implement(Service)]
+#[tracing::instrument(skip_all, level = "debug")]
+pub async fn summary_pdus_at<Pdu: Event>(
+	&self,
+	event: &Pdu,
+	event_json: &CanonicalJsonObject,
+	room_version: &RoomVersionId,
+	shortstatehash: Result<ShortStateHash>,
 ) -> Vec<Box<RawJsonValue>> {
 	let room_id = event.room_id();
 	let membership = self
@@ -818,13 +861,11 @@ pub async fn summary_pdus<Pdu: Event>(
 		.await;
 
 	// A room with a membership event to summarize has a snapshot; a failed read is a fault.
-	let shortstatehash = self
-		.get_room_shortstatehash(room_id)
+	let shortstatehash = shortstatehash
 		.inspect_err(|error| {
 			warn!(%room_id, %error, "Omitting summary state of an unreadable snapshot.");
 		})
-		.ok()
-		.await;
+		.ok();
 
 	shortstatehash
 		.into_iter()
@@ -1077,6 +1118,22 @@ pub async fn collapse_forward_extremities(
 		.await;
 
 	extremities.len().saturating_sub(1)
+}
+
+/// Reports whether a room has at least one forward extremity stored.
+///
+/// Only the create event can be built here without one, so a room this server
+/// never held or has purged reports `false`. A failed cursor read is returned
+/// as the error, never mistaken for an empty frontier.
+#[implement(Service)]
+#[tracing::instrument(level = "trace", skip(self))]
+pub async fn has_forward_extremities(&self, room_id: &RoomId) -> Result<bool> {
+	let prefix = (room_id, Interfix);
+
+	pin!(self.db.roomid_pduleaves.keys_prefix_raw(&prefix))
+		.next()
+		.map(|next| next.transpose().map(|key| key.is_some()))
+		.await
 }
 
 #[implement(Service)]

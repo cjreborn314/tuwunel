@@ -14,7 +14,7 @@ use ruma::{
 	DeviceId, OwnedDeviceId, OwnedRoomId, OwnedUserId, RoomId, UserId,
 	api::client::sync::sync_events::v5::{
 		ConnId as ConnectionId, ListId, Request, request,
-		request::{AccountData, E2EE, Profiles, Receipts, ToDevice, Typing},
+		request::{AccountData, E2EE, Profiles, Receipts, StickyEvents, ToDevice, Typing},
 	},
 	profile::ProfileFieldName,
 };
@@ -570,7 +570,7 @@ pub fn own_profile_owed(&self) -> bool {
 #[implement(Connection)]
 #[tracing::instrument(level = "debug", skip_all)]
 pub fn update_cache(&mut self, request: &Request) -> bool {
-	let e2ee_enabled = self.extensions.e2ee.enabled == Some(true);
+	let e2ee_enabled = self.extensions.e2ee.enabled;
 	let lists_changed = Self::update_cache_lists(request, self);
 	let subscriptions_changed = Self::update_cache_subscriptions(request, self);
 
@@ -578,9 +578,7 @@ pub fn update_cache(&mut self, request: &Request) -> bool {
 
 	self.update_cache_profiles_owed(fields_widened);
 
-	lists_changed
-		|| subscriptions_changed
-		|| (!e2ee_enabled && self.extensions.e2ee.enabled == Some(true))
+	lists_changed || subscriptions_changed || (!e2ee_enabled && self.extensions.e2ee.enabled)
 }
 
 #[implement(Connection)]
@@ -696,6 +694,7 @@ fn update_cache_extensions(request: &Request, cached: &mut Self) -> bool {
 	Self::update_cache_typing(&request.typing, &mut cached.typing);
 	Self::update_cache_to_device(&request.to_device, &mut cached.to_device);
 	Self::update_cache_e2ee(&request.e2ee, &mut cached.e2ee);
+	Self::update_cache_sticky_events(&request.sticky_events, &mut cached.sticky_events);
 
 	Self::update_cache_profiles(&request.profiles, &mut cached.profiles)
 }
@@ -722,8 +721,16 @@ fn update_cache_typing(request: &Typing, cached: &mut Typing) {
 }
 
 #[implement(Connection)]
-fn update_cache_to_device(request: &ToDevice, cached: &mut ToDevice) {
+fn update_cache_sticky_events(request: &StickyEvents, cached: &mut StickyEvents) {
 	some_or_sticky(request.enabled.as_ref(), &mut cached.enabled);
+	some_or_sticky(request.limit.as_ref(), &mut cached.limit);
+	some_or_sticky(request.lists.as_ref(), &mut cached.lists);
+	some_or_sticky(request.rooms.as_ref(), &mut cached.rooms);
+}
+
+#[implement(Connection)]
+fn update_cache_to_device(request: &ToDevice, cached: &mut ToDevice) {
+	cached.enabled = request.enabled;
 	cached.since.clone_from(&request.since);
 	cached.limit = request.limit;
 }
@@ -786,9 +793,7 @@ fn fields_widened(
 }
 
 #[implement(Connection)]
-fn update_cache_e2ee(request: &E2EE, cached: &mut E2EE) {
-	some_or_sticky(request.enabled.as_ref(), &mut cached.enabled);
-}
+fn update_cache_e2ee(request: &E2EE, cached: &mut E2EE) { cached.enabled = request.enabled; }
 
 #[implement(Connection)]
 fn update_cache_profiles_owed(&mut self, fields_widened: bool) {

@@ -149,7 +149,7 @@ jobs:
     outputs:
       cargo_profiles: ${{inputs.cargo_profiles || vars.CARGO_PROFILES || env.default_cargo_profiles}}
       feat_sets: ${{inputs.feat_sets || vars.FEAT_SETS || env.default_feat_sets}}
-      rust_toolchains: ${{inputs.rust_toolchains || env.default_rust_toolchains}}
+      rust_toolchains: ${{inputs.rust_toolchains || vars.RUST_TOOLCHAINS || env.default_rust_toolchains}}
       rust_targets: ${{inputs.rust_targets || vars.RUST_TARGETS || env.default_rust_targets}}
       sys_names: ${{inputs.sys_names || vars.SYS_NAMES || env.default_sys_names}}
       sys_targets: ${{inputs.sys_targets || vars.SYS_TARGETS || env.default_sys_targets}}
@@ -178,6 +178,8 @@ jobs:
       complement_interop_run: ${{inputs.complement_interop_run || '.*'}}
       enable_test_mas: ${{fromJSON(inputs.enable_test_mas || 'true')}}
       mas_verbose: ${{fromJSON(inputs.mas_verbose || 'false')}}
+      enable_test_policyserv: ${{fromJSON(inputs.enable_test_policyserv || 'true')}}
+      policyserv_verbose: ${{fromJSON(inputs.policyserv_verbose || 'false')}}
       enable_test_playwright: ${{fromJSON(inputs.enable_test_playwright || env.is_branch || 'false')}}
       playwright_shards: ${{inputs.playwright_shards || vars.PLAYWRIGHT_SHARDS || env.default_playwright_shards}}
       playwright_workers: ${{inputs.playwright_workers || vars.PLAYWRIGHT_WORKERS || env.default_playwright_workers}}
@@ -201,13 +203,11 @@ jobs:
       release_url: ${{steps.release.outputs.upload_url}}
       docker_repo: ${{vars.DOCKER_REPO}}
       docker_acct: ${{vars.DOCKER_ACCT}}
-      apt_ssh_dest: ${{vars.APT_SSH_DEST}}
-      apt_ssh_hostkey: ${{vars.APT_SSH_HOSTKEY}}
 
     strategy:
       fail-fast: true
       matrix:
-        runner: ${{fromJSON(inputs.runners || vars.RUNNERS || '["het"]')}}
+        runner: ${{fromJSON(inputs.runners || vars.RUNNERS || '["het","gcp"]')}}
         # Mirrors the machines output (strategy cannot read env.is_fat), so a
         # lean run never waits on a host none of its jobs will use.
         machine: ${{fromJSON(inputs.machines || ((contains(github.ref, 'tags/v') || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/test') && vars.MACHINES) || '["X64"]')}}
@@ -296,10 +296,7 @@ jobs:
         [
           {"cargo_profile": "test", "feat_set": "logging"},
           {"cargo_profile": "test", "rust_toolchain": "msrv", "feat_set": "none"},
-          {"rust_toolchain": "stable", "cargo_profile": "release"},
-          {"rust_toolchain": "stable", "cargo_profile": "release-native"},
-          {"rust_toolchain": "stable", "feat_set": "none"},
-          {"rust_toolchain": "stable", "feat_set": "default"},
+          {"cargo_profile": "test", "rust_toolchain": "stable", "feat_set": "none"},
           {"cargo_profile": "test", "rust_target": "aarch64-unknown-linux-gnu"},
           {"cargo_profile": "bench"},
           {"cargo_profile": "release", "rust_toolchain": "nightly", "feat_set": "none"},
@@ -310,6 +307,7 @@ jobs:
           {"cargo_profile": "release-native", "feat_set": "default"},
           {"cargo_profile": "release-native", "feat_set": "logging"},
           {"cargo_profile": "release-native", "rust_toolchain": "msrv"},
+          {"cargo_profile": "release-native", "rust_toolchain": "stable"},
           {"cargo_profile": "release-native", "rust_target": "aarch64-unknown-linux-gnu"},
           {"rust_target": "aarch64-unknown-linux-gnu", "feat_set": "none"},
           {"rust_target": "aarch64-unknown-linux-gnu", "feat_set": "default"},
@@ -357,6 +355,8 @@ jobs:
       complement_interop_run: ${{needs.init.outputs.complement_interop_run}}
       enable_mas: ${{needs.init.outputs.enable_test_mas}}
       mas_verbose: ${{needs.init.outputs.mas_verbose}}
+      enable_policyserv: ${{needs.init.outputs.enable_test_policyserv}}
+      policyserv_verbose: ${{needs.init.outputs.policyserv_verbose}}
       enable_playwright: ${{needs.init.outputs.enable_test_playwright}}
       playwright_shards: ${{needs.init.outputs.playwright_shards}}
       playwright_workers: ${{needs.init.outputs.playwright_workers}}
@@ -370,7 +370,6 @@ jobs:
       machines: ${{needs.init.outputs.machines}}
       excludes: >
         [
-          {"rust_toolchain": "stable"},
           {"cargo_profile": "test", "rust_toolchain": "msrv", "feat_set": "none"},
           {"cargo_profile": "test", "rust_target": "aarch64-unknown-linux-gnu"},
           {"cargo_profile": "release-debuginfo"},
@@ -452,7 +451,7 @@ jobs:
           {"cargo_profile": "release-debuginfo", "sys_target": "x86_64-v3-linux-gnu"},
           {"cargo_profile": "release-debuginfo", "sys_target": "x86_64-v4-linux-gnu"},
           {"cargo_profile": "release", "rust_toolchain": "nightly"},
-          {"rust_toolchain": "stable"},
+          {"rust_toolchain": "msrv"},
           {"rust_target": "aarch64-unknown-linux-gnu", "feat_set": "all"},
           {"rust_target": "aarch64-unknown-linux-gnu", "bake_target": "nix"},
           {"rust_target": "aarch64-unknown-linux-gnu", "sys_target": "x86_64-v1-linux-gnu"},
@@ -500,8 +499,6 @@ jobs:
       checkout: ${{needs.init.outputs.checkout}}
       docker_repo: ${{needs.init.outputs.docker_repo}}
       docker_acct: ${{needs.init.outputs.docker_acct}}
-      apt_ssh_dest: ${{needs.init.outputs.apt_ssh_dest}}
-      apt_ssh_hostkey: ${{needs.init.outputs.apt_ssh_hostkey}}
       release_url: ${{needs.init.outputs.release_url}}
       pages_url: ${{needs.init.outputs.pages_url}}
       cargo_profiles: ${{needs.init.outputs.cargo_profiles}}
@@ -521,7 +518,7 @@ jobs:
           {"cargo_profile": "release-debuginfo"},
           {"cargo_profile": "release-native"},
           {"rust_toolchain": "nightly"},
-          {"rust_toolchain": "stable"},
+          {"rust_toolchain": "msrv"},
           {"rust_target": "aarch64-unknown-linux-gnu", "sys_target": "x86_64-v1-linux-gnu"},
           {"rust_target": "aarch64-unknown-linux-gnu", "sys_target": "x86_64-v2-linux-gnu"},
           {"rust_target": "aarch64-unknown-linux-gnu", "sys_target": "x86_64-v3-linux-gnu"},
@@ -540,7 +537,6 @@ jobs:
     secrets:
       ghcr_token: ${{ secrets.GHCR_TOKEN }}
       dockerhub_token: ${{ secrets.DOCKERHUB_TOKEN }}
-      apt_ssh_key: ${{ secrets.APT_DEPLOY_SSH_KEY }}
 
 #  stats:
 #    if: >

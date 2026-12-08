@@ -1,30 +1,28 @@
 pub(super) mod check;
+#[cfg(test)]
+mod tests;
 
 use ruma::{
-	CanonicalJsonObject, CanonicalJsonValue, EventId, RoomId, RoomVersionId,
+	CanonicalJsonObject, CanonicalJsonValue, EventId, RoomId, RoomVersionId, ServerName,
 	room_version_rules::{EventsReferenceFormatVersion, RoomVersionRules},
 };
 use tuwunel_core::{extract_variant, is_equal_to};
 
-use super::unsigned::PRIVATE;
 use crate::room_version;
 
 /// Converts a stored PDU object to its federation wire representation.
 ///
-/// Unsigned fields private to the sender are removed, and room-version rules
-/// select the fields and event-reference shape sent to peers. When rules are
-/// unavailable, the event ID is removed without rewriting event references.
+/// Unsigned data is never sent: the signatures do not cover it, no peer reads
+/// the fields stored there, and they hold server aggregates such as a thread's
+/// newest reply. Room-version rules select the fields and event-reference shape
+/// sent to peers. When rules are unavailable, the event ID is removed without
+/// rewriting event references.
 #[must_use]
 pub fn into_outgoing_federation(
 	mut pdu_json: CanonicalJsonObject,
 	room_version: &RoomVersionId,
 ) -> CanonicalJsonObject {
-	if let Some(unsigned) = pdu_json
-		.get_mut("unsigned")
-		.and_then(|val| val.as_object_mut())
-	{
-		unsigned.retain(|key, _| !PRIVATE.contains(&key.as_str()));
-	}
+	pdu_json.remove("unsigned");
 
 	let Ok(room_rules) = room_version::rules(room_version) else {
 		pdu_json.remove("event_id");
@@ -106,6 +104,86 @@ pub fn from_incoming_federation(
 
 	if !room_rules.event_format.require_event_id {
 		pdu_json.insert("event_id".into(), CanonicalJsonValue::String(event_id.into()));
+	}
+
+	pdu_json
+}
+
+/// Adds one server's signatures to a PDU object.
+///
+/// Signatures the object already holds are kept, those of this server
+/// included, and a held key wins over the same key added. An object without a
+/// `signatures` map is returned unchanged.
+#[must_use]
+pub fn with_server_signatures(
+	mut pdu_json: CanonicalJsonObject,
+	server: &ServerName,
+	signatures: CanonicalJsonObject,
+) -> CanonicalJsonObject {
+	let Some(CanonicalJsonValue::Object(all)) = pdu_json.get_mut("signatures") else {
+		return pdu_json;
+	};
+
+	match all.get_mut(server.as_str()) {
+		| Some(CanonicalJsonValue::Object(held)) =>
+			for (key_id, signature) in signatures {
+				held.entry(key_id).or_insert(signature);
+			},
+		| _ => {
+			all.insert(server.as_str().into(), CanonicalJsonValue::Object(signatures));
+		},
+	}
+
+	pdu_json
+}
+
+/// Replaces a PDU object's signatures with one server's.
+///
+/// Signatures are excluded from the signed bytes, so the result verifies against
+/// that server's keys alone, where a verifier would otherwise demand keys for
+/// every signer present.
+#[must_use]
+pub fn with_only_server_signatures(
+	mut pdu_json: CanonicalJsonObject,
+	server: &ServerName,
+	signatures: CanonicalJsonObject,
+) -> CanonicalJsonObject {
+	let all = [(server.as_str().into(), CanonicalJsonValue::Object(signatures))];
+
+	pdu_json.insert("signatures".into(), CanonicalJsonValue::Object(all.into()));
+	pdu_json
+}
+
+/// Returns one server's signatures on a PDU object, by key ID.
+///
+/// There are none when the object has no `signatures` map or holds no object
+/// under that server's name.
+#[must_use]
+pub fn server_signatures<'a>(
+	pdu_json: &'a CanonicalJsonObject,
+	server: &ServerName,
+) -> Option<&'a CanonicalJsonObject> {
+	pdu_json
+		.get("signatures")
+		.and_then(CanonicalJsonValue::as_object)
+		.and_then(|all| all.get(server.as_str()))
+		.and_then(CanonicalJsonValue::as_object)
+}
+
+/// Adds entries to a PDU object's unsigned data.
+///
+/// The entries extend an existing `unsigned` object, replacing keys it already
+/// holds; a missing or malformed `unsigned` is set to them.
+#[must_use]
+pub fn with_unsigned(
+	mut pdu_json: CanonicalJsonObject,
+	unsigned: CanonicalJsonObject,
+) -> CanonicalJsonObject {
+	match pdu_json.get_mut("unsigned") {
+		| Some(CanonicalJsonValue::Object(stored)) => stored.extend(unsigned),
+		| _ => {
+			pdu_json.insert("unsigned".into(), CanonicalJsonValue::Object(unsigned));
+		},
 	}
 
 	pdu_json

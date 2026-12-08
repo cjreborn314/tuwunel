@@ -4,7 +4,7 @@
 //! membership metadata. Invite and tombstone checks use the normal event-build
 //! pipeline as non-persisting authorization probes.
 
-use futures::TryFutureExt;
+use futures::{TryFutureExt, future::OptionFuture};
 use ruma::{
 	EventId, RoomId, UserId,
 	events::{
@@ -18,11 +18,25 @@ use ruma::{
 };
 use tuwunel_core::{
 	Err, Result, err, implement,
-	utils::{BoolExt, FutureBoolExt, OptionExt, future::TryExtExt, result::NotFound},
+	utils::{
+		BoolExt, FutureBoolExt, OptionExt, future::TryExtExt, result::NotFound, time::now_millis,
+	},
 };
 use tuwunel_matrix::{Event, PduCount, StateKey, pdu::PduBuilder};
 
 use crate::rooms::{short::ShortStateHash, state::RoomMutexGuard};
+
+/// The state an event's visibility is judged against.
+///
+/// Only the event's own recorded state lets a change of history visibility also
+/// be judged under the value it sets.
+#[derive(Clone, Copy)]
+struct Snapshot {
+	shortstatehash: ShortStateHash,
+
+	/// The event's own recorded state, not the room's current state standing in.
+	recorded: bool,
+}
 
 /// Reports whether a user may redact an event in a room.
 ///
@@ -101,103 +115,368 @@ pub async fn user_can_redact(
 /// hidden when the room has none, as it is when the event's state cannot be
 /// read. Missing or invalid history visibility defaults to `shared`, whose
 /// decision also accounts for the user's membership intervals around the
-/// event. Under `joined` and `invited`, the user's own membership event is
-/// visible when the membership it sets qualifies, per the spec's
-/// before-or-after rule.
+/// event. Per the spec's before-or-after rule, the user's own membership event
+/// is visible under `joined` and `invited` when the membership it sets
+/// qualifies, and a change of history visibility is visible when either the
+/// value before it or the value it sets allows the user.
+///
+/// An accepted, unexpired sticky event (MSC4354) is visible to a user joined to
+/// the room whatever its history visibility, and even when the event's state
+/// fails to read, though not when the room has no state at all.
 #[implement(super::Service)]
 #[tracing::instrument(skip_all, level = "trace")]
 pub async fn user_can_see_event<Pdu>(&self, user_id: &UserId, pdu: &Pdu) -> bool
 where
 	Pdu: Event,
 {
-	let room_id = pdu.room_id();
-	let Ok(shortstatehash) = self
-		.services
-		.state
-		.pdu_shortstatehash(pdu.event_id())
-		.or_else(async |error| {
-			// Only a missing snapshot falls back, so a failed read cannot widen access.
-			if !error.is_not_found() {
-				return Err(error);
-			}
+	let visible = match self.event_snapshot(pdu).await {
+		| Ok(None) => return false,
+		| Err(error) => Err(error),
+		| Ok(Some(snapshot)) => {
+			let history_visibility = self
+				.history_visibility(snapshot.shortstatehash)
+				.await;
 
-			self.services
-				.state
-				.get_room_shortstatehash(room_id)
-				.await
-		})
-		.await
-	else {
-		return false;
+			let before = self
+				.visible_at(user_id, pdu, snapshot.shortstatehash, Ok(history_visibility))
+				.await;
+
+			let after = self
+				.after_side(user_id, pdu, snapshot, &before)
+				.await;
+
+			either_side(before, after)
+		},
 	};
 
-	match self.history_visibility(shortstatehash).await {
-		| HistoryVisibility::WorldReadable => true,
+	self.or_sticky(user_id, pdu, visible)
+		.unwrap_or_else(|_| false)
+		.await
+}
+
+/// Decides whether a user may see an event, keeping a failed read apart from a
+/// denial.
+///
+/// Grants and denials follow [`Self::user_can_see_event`]. A failed read of the
+/// snapshot, its history-visibility event or a membership record is returned as
+/// an error unless another check grants the event regardless, such as the
+/// sticky grant. On a failed history-visibility read `user_can_see_event`
+/// assumes `shared` instead, and on any other it denies the event unless such a
+/// check grants it. Absent history visibility is still `shared`, an absent
+/// member event still `leave`, and an event recorded without state in a room
+/// without any is still denied.
+#[implement(super::Service)]
+#[tracing::instrument(skip_all, level = "trace")]
+pub async fn try_user_can_see_event<Pdu>(&self, user_id: &UserId, pdu: &Pdu) -> Result<bool>
+where
+	Pdu: Event,
+{
+	let visible = match self.event_snapshot(pdu).await {
+		| Ok(None) => return Ok(false),
+		| Err(error) => Err(error),
+		| Ok(Some(snapshot)) => {
+			let history_visibility = self
+				.try_history_visibility(snapshot.shortstatehash)
+				.await;
+
+			let before = self
+				.visible_at(user_id, pdu, snapshot.shortstatehash, history_visibility)
+				.await;
+
+			let after = self
+				.after_side(user_id, pdu, snapshot, &before)
+				.await;
+
+			either_side(before, after)
+		},
+	};
+
+	self.or_sticky(user_id, pdu, visible).await
+}
+
+/// Selects the snapshot an event's visibility is judged against.
+///
+/// That is the event's own, or the room's current state for an event recorded
+/// without one, and `None` when the room has no state either. Only a missing
+/// snapshot falls back, so a failed read cannot widen access.
+#[implement(super::Service)]
+async fn event_snapshot<Pdu>(&self, pdu: &Pdu) -> Result<Option<Snapshot>>
+where
+	Pdu: Event,
+{
+	let state = &self.services.state;
+	let Some(shortstatehash) = state
+		.pdu_shortstatehash(pdu.event_id())
+		.await
+		.present()?
+	else {
+		return state
+			.get_room_shortstatehash(pdu.room_id())
+			.map_ok(|shortstatehash| Snapshot { shortstatehash, recorded: false })
+			.await
+			.present();
+	};
+
+	Ok(Some(Snapshot { shortstatehash, recorded: true }))
+}
+
+/// Checks the value a change of history visibility sets, when the value before
+/// it did not grant the user and the event's own recorded state judged it.
+///
+/// An event judged by the room's current state instead, being backfilled or
+/// only an outlier, gets no grant from its own content. Returning the future
+/// directly spares the entry points an async frame of their own, which the
+/// debug-build worker stack cannot afford.
+#[implement(super::Service)]
+fn after_side<'a, Pdu>(
+	&'a self,
+	user_id: &'a UserId,
+	pdu: &'a Pdu,
+	snapshot: Snapshot,
+	before: &Result<bool>,
+) -> OptionFuture<impl Future<Output = Result<bool>> + Send + use<'a, Pdu>>
+where
+	Pdu: Event + 'a,
+{
+	matches!(before, Ok(true))
+		.is_false()
+		.and_is(snapshot.recorded)
+		.and_then(|| set_history_visibility(pdu))
+		.map_async(|after| self.visible_after(user_id, pdu, snapshot.shortstatehash, after))
+}
+
+/// Judges a change of history visibility under the value it sets.
+///
+/// Membership is the same on both sides of such an event, which changes none.
+/// Only an event the timeline accepted is judged so: a soft-failed one also has
+/// its own recorded state, but clients are not shown it.
+#[implement(super::Service)]
+// cold arm, kept off the debug-build worker stack every visibility caller shares
+#[cfg_attr(debug_assertions, tuwunel_core::async_noinline)]
+async fn visible_after<'a, Pdu>(
+	&'a self,
+	user_id: &'a UserId,
+	pdu: &'a Pdu,
+	shortstatehash: ShortStateHash,
+	after: HistoryVisibility,
+) -> Result<bool>
+where
+	Pdu: Event + 'a,
+{
+	let event_id = pdu.event_id();
+	let position = self
+		.services
+		.timeline
+		.pdu_position(event_id)
+		.await?;
+
+	if position.pdu_id(event_id)?.is_none() {
+		return Ok(false);
+	}
+
+	self.visible_at(user_id, pdu, shortstatehash, Ok(after))
+		.await
+}
+
+/// Judges an event under the history visibility of its snapshot.
+///
+/// Read errors are returned to the caller, which can still grant a sticky
+/// event.
+#[implement(super::Service)]
+async fn visible_at<Pdu>(
+	&self,
+	user_id: &UserId,
+	pdu: &Pdu,
+	shortstatehash: ShortStateHash,
+	history_visibility: Result<HistoryVisibility>,
+) -> Result<bool>
+where
+	Pdu: Event,
+{
+	let membership = || self.try_user_membership(shortstatehash, user_id);
+	let own = || pdu.membership_for(user_id);
+
+	match history_visibility {
+		| Err(error) => Err(error),
+		| Ok(HistoryVisibility::WorldReadable) => Ok(true),
 
 		// Allow the user's own invite or join, or a user at least invited at the event
-		| HistoryVisibility::Invited =>
-			matches!(
-				pdu.membership_for(user_id),
-				Some(MembershipState::Join | MembershipState::Invite)
-			) || self
-				.user_was_invited(shortstatehash, user_id)
+		| Ok(HistoryVisibility::Invited)
+			if matches!(own(), Some(MembershipState::Join | MembershipState::Invite)) =>
+			Ok(true),
+
+		| Ok(HistoryVisibility::Invited) =>
+			membership()
+				.map_ok(|membership| {
+					matches!(membership, MembershipState::Join | MembershipState::Invite)
+				})
 				.await,
 
 		// Allow the user's own join, or a user joined at the event
-		| HistoryVisibility::Joined =>
-			matches!(pdu.membership_for(user_id), Some(MembershipState::Join))
-				|| self
-					.user_was_joined(shortstatehash, user_id)
-					.await,
+		| Ok(HistoryVisibility::Joined) if matches!(own(), Some(MembershipState::Join)) =>
+			Ok(true),
+
+		| Ok(HistoryVisibility::Joined) =>
+			membership()
+				.map_ok(|membership| matches!(membership, MembershipState::Join))
+				.await,
 
 		// An unrecognized value is treated as shared.
-		| HistoryVisibility::Shared | _ =>
-			self.user_shared_history(shortstatehash, room_id, pdu.event_id(), user_id)
+		| Ok(HistoryVisibility::Shared | _) =>
+			self.user_shared_history(shortstatehash, pdu, user_id)
 				.await,
 	}
+}
+
+/// Grants a joined user's sticky event (MSC4354) whatever its history
+/// visibility.
+///
+/// A failed read on either side is the error only when neither grants the
+/// event.
+#[implement(super::Service)]
+async fn or_sticky<Pdu>(&self, user_id: &UserId, pdu: &Pdu, visible: Result<bool>) -> Result<bool>
+where
+	Pdu: Event,
+{
+	if matches!(visible, Ok(true)) {
+		return Ok(true);
+	}
+
+	let sticky = self.user_sees_sticky(user_id, pdu).await;
+
+	if matches!(sticky, Ok(true)) {
+		return Ok(true);
+	}
+
+	visible.and(sticky)
+}
+
+/// Whether a user currently joined to the room may see a sticky event its
+/// history visibility hides (MSC4354).
+///
+/// The event must be unexpired by its own sticky object, which a redaction
+/// removes, and by its index row, which only an accepted event has. A failed
+/// read is the error only when the other read does not deny the event.
+#[implement(super::Service)]
+#[tracing::instrument(level = "trace", skip_all)]
+async fn user_sees_sticky<Pdu>(&self, user_id: &UserId, pdu: &Pdu) -> Result<bool>
+where
+	Pdu: Event,
+{
+	let now = now_millis();
+
+	if pdu.sticky_until(now).is_none() {
+		return Ok(false);
+	}
+
+	let indexed = self
+		.services
+		.sticky
+		.try_indexed_unexpired(pdu.event_id(), now)
+		.await;
+
+	if matches!(indexed, Ok(false)) {
+		return Ok(false);
+	}
+
+	let joined = self
+		.services
+		.state_cache
+		.try_is_joined(user_id, pdu.room_id())
+		.await;
+
+	if matches!(joined, Ok(false)) {
+		return Ok(false);
+	}
+
+	indexed.and(joined)
 }
 
 /// Whether a user may see an event under `shared` history visibility.
 ///
 /// A current member sees the whole room, which the first check answers without
-/// touching room state. A former member keeps events through their latest
-/// leave, and lookup failures deny access.
+/// touching room state; a user joined at the event sees it too, and a former
+/// member keeps events through their latest leave. A failed read is the error
+/// only when no check grants the event.
 #[implement(super::Service)]
-async fn user_shared_history(
+async fn user_shared_history<Pdu>(
 	&self,
 	shortstatehash: ShortStateHash,
-	room_id: &RoomId,
-	event_id: &EventId,
+	pdu: &Pdu,
 	user_id: &UserId,
-) -> bool {
+) -> Result<bool>
+where
+	Pdu: Event,
+{
+	let joined = self
+		.services
+		.state_cache
+		.try_is_joined(user_id, pdu.room_id())
+		.await;
+
+	if matches!(joined, Ok(true)) {
+		return Ok(true);
+	}
+
+	let joined_at_event = self
+		.try_user_membership(shortstatehash, user_id)
+		.map_ok(|membership| matches!(membership, MembershipState::Join))
+		.await;
+
+	if matches!(joined_at_event, Ok(true)) {
+		return Ok(true);
+	}
+
+	let departed_after = self.departed_after(pdu, user_id).await;
+
+	if matches!(departed_after, Ok(true)) {
+		return Ok(true);
+	}
+
+	joined.and(joined_at_event).and(departed_after)
+}
+
+/// Whether a former member's latest leave falls no earlier than the event.
+///
+/// A user who never joined, or whose leave or the event's position is
+/// missing, is denied; a failed read or a position that does not decode is an
+/// error.
+#[implement(super::Service)]
+async fn departed_after<Pdu>(&self, pdu: &Pdu, user_id: &UserId) -> Result<bool>
+where
+	Pdu: Event,
+{
 	let state_cache = &self.services.state_cache;
+	let room_id = pdu.room_id();
+	let event_id = pdu.event_id();
 
-	if state_cache.is_joined(user_id, room_id).await
-		|| self
-			.user_was_joined(shortstatehash, user_id)
-			.await
+	if state_cache
+		.try_once_joined(user_id, room_id)
+		.await?
+		.is_false()
 	{
-		return true;
+		return Ok(false);
 	}
 
-	if !state_cache.once_joined(user_id, room_id).await {
-		return false;
-	}
-
-	let Ok(left_count) = state_cache.get_left_count(room_id, user_id).await else {
-		return false;
+	let Some(left_count) = state_cache
+		.get_left_count(room_id, user_id)
+		.await
+		.present()?
+	else {
+		return Ok(false);
 	};
 
-	let Ok(event_count) = self
+	let pdu_id = self
 		.services
 		.timeline
-		.get_pdu_count(event_id)
-		.await
-	else {
-		return false;
-	};
+		.pdu_position(event_id)
+		.await?
+		.pdu_id(event_id)?;
 
-	event_count <= PduCount::from_unsigned(left_count)
+	let visible =
+		pdu_id.is_some_and(|pdu_id| pdu_id.pdu_count() <= PduCount::from_unsigned(left_count));
+
+	Ok(visible)
 }
 
 /// Reports whether a user may read the room's state events.
@@ -552,6 +831,33 @@ pub async fn user_can_tombstone(
 		)
 		.await
 		.is_ok()
+}
+
+/// The value a change of history visibility sets.
+///
+/// Content that does not parse sets `shared`, as the snapshot readers read it.
+fn set_history_visibility<Pdu>(pdu: &Pdu) -> Option<HistoryVisibility>
+where
+	Pdu: Event,
+{
+	pdu.is_type_and_state_key(&TimelineEventType::RoomHistoryVisibility, "")
+		.then(|| {
+			pdu.get_content().map_or(
+				HistoryVisibility::Shared,
+				|content: RoomHistoryVisibilityEventContent| content.history_visibility,
+			)
+		})
+}
+
+/// Combines the judgments before and after a change of history visibility.
+///
+/// A grant on either side outweighs a failed read on the other.
+fn either_side(before: Result<bool>, after: Option<Result<bool>>) -> Result<bool> {
+	match after {
+		| None | Some(Ok(false)) => before,
+		| Some(Ok(true)) => Ok(true),
+		| Some(Err(error)) => before.and(Err(error)),
+	}
 }
 
 #[cfg(test)]

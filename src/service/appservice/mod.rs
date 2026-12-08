@@ -1,6 +1,7 @@
 mod append;
 mod namespace_regex;
 mod ping;
+pub mod proxy;
 mod registration_info;
 pub(crate) mod request;
 #[cfg(test)]
@@ -10,9 +11,10 @@ mod thirdparty;
 #[cfg(unix)]
 use std::sync::Mutex;
 use std::{
-	collections::BTreeMap,
+	collections::{BTreeMap, btree_map::Values},
 	ffi::OsStr,
 	fs::{self, read_dir},
+	iter::Filter,
 	sync::Arc,
 };
 
@@ -27,10 +29,14 @@ use tuwunel_core::smallstr::SmallString;
 use tuwunel_core::{
 	Err, Result, defer, err, implement,
 	utils::{BoolExt, stream::IterStream},
+	warn,
 };
 use tuwunel_database::Map;
 
-pub use self::{namespace_regex::NamespaceRegex, registration_info::RegistrationInfo};
+pub use self::{
+	namespace_regex::NamespaceRegex,
+	registration_info::{IS_JOINED_SCOPE, PROXY_PREFIXES, RegistrationInfo, proxy_claim},
+};
 #[cfg(unix)]
 use crate::client::make_appservice_unix;
 
@@ -54,6 +60,19 @@ struct Data {
 }
 
 type Registrations = BTreeMap<String, RegistrationInfo>;
+
+const KNOWN_SCOPES: [&str; 1] = [IS_JOINED_SCOPE];
+
+// The proxied paths native LiveKit serves itself, after their version segments.
+const NATIVE_LIVEKIT_PATHS: [&str; 2] =
+	["rtc/livekit/get_token", "rtc/livekit/delegate_delayed_leave"];
+
+/// The registrations [`receivers`] yields.
+///
+/// A named type rather than an opaque one, so a caller may shorten its borrow
+/// of the registry.
+pub type Receivers<'a> =
+	Filter<Values<'a, String, RegistrationInfo>, fn(&&RegistrationInfo) -> bool>;
 
 #[async_trait]
 impl crate::Service for Service {
@@ -137,23 +156,42 @@ impl Service {
 	/// Loads one registration into the runtime registry at startup.
 	///
 	/// An id already loaded is refused, as is an `as_token` another id holds,
-	/// and a missing sender user is created.
+	/// and a missing sender user is created. An unknown scope is logged and
+	/// ignored, so a registration written for a later release still loads; so
+	/// is an invalid proxy claim, or one an earlier registration holds.
 	pub async fn load_appservice(&self, registration: Registration) -> Result {
 		let registration_info =
 			RegistrationInfo::new(registration, self.services.globals.server_name())?;
 
+		let id = registration_info.registration.id.clone();
+
+		if let Some(scope) = registration_info.unknown_scope() {
+			warn!(%id, %scope, "Ignoring an unknown scope in the appservice registration");
+		}
+
+		if let Err(error) = proxy_claim(&registration_info.registration) {
+			warn!(%id, %error, "Ignoring the invalid proxy claim in the appservice registration");
+		}
+
 		let mut registrations = self.registration_info.write().await;
 
-		let id = &registration_info.registration.id;
-
-		if registrations.contains_key(id) {
+		if registrations.contains_key(&id) {
 			return Err!("Duplicate id: {id}");
 		}
+
+		let registration_info = match claim_holder(&registrations, &registration_info) {
+			| None => registration_info,
+			| Some(holder) => {
+				warn!(%id, %holder, "Ignoring a proxy claim another appservice holds");
+				registration_info.without_proxy_claim()
+			},
+		};
 
 		self.admit_registration(&registrations, &registration_info)
 			.await?;
 
-		registrations.insert(id.clone(), registration_info);
+		self.warn_native_livekit(&registration_info);
+		registrations.insert(id, registration_info);
 
 		Ok(())
 	}
@@ -163,7 +201,8 @@ impl Service {
 	/// An id this method registered before is replaced, and its cached room
 	/// participation is dropped. An id loaded from the configuration or
 	/// `appservice_dir` is refused, since both would load at the next startup
-	/// and collide.
+	/// and collide. A scope this server does not know is refused too, as is an
+	/// invalid proxy claim or one another appservice holds.
 	pub async fn register_appservice(&self, registration: Registration) -> Result {
 		self.loaded().await;
 
@@ -174,15 +213,28 @@ impl Service {
 		let registration_info =
 			RegistrationInfo::new(registration, self.services.globals.server_name())?;
 
+		if let Some(scope) = registration_info.unknown_scope() {
+			return Err!("Unknown scope {scope:?} in appservice {id}");
+		}
+
+		if let Err(error) = proxy_claim(&registration_info.registration) {
+			return Err!("Invalid proxy claim in appservice {id}: {error}");
+		}
+
 		let mut registrations = self.registration_info.write().await;
 
 		if registrations.contains_key(&id) && self.is_persisted(&id).await.is_false() {
 			return Err!("Cannot replace config appservice {id}");
 		}
 
+		if let Some(holder) = claim_holder(&registrations, &registration_info) {
+			return Err!("Appservice {holder} already claims the proxy prefix of {id}");
+		}
+
 		self.admit_registration(&registrations, &registration_info)
 			.await?;
 
+		self.warn_native_livekit(&registration_info);
 		self.db
 			.id_appserviceregistrations
 			.insert(&id, yaml);
@@ -257,6 +309,19 @@ impl Service {
 			.ok_or_else(|| err!(Request(NotFound("Missing or invalid appservice token"))))
 	}
 
+	/// MSC4512: the registration whose proxy claim covers a proxied path.
+	///
+	/// `remainder` is the path after its version segments, as
+	/// [`proxy::split_path`] returns it. At most one registration holds a
+	/// prefix, so at most one matches.
+	pub async fn find_proxy_claim(&self, remainder: &str) -> Option<RegistrationInfo> {
+		self.read()
+			.await
+			.values()
+			.find(|info| info.proxy_covers(remainder))
+			.cloned()
+	}
+
 	/// Checks if a given user id matches any exclusive appservice regex
 	pub async fn is_exclusive_user_id(&self, user_id: &UserId) -> bool {
 		self.read()
@@ -328,6 +393,45 @@ impl Service {
 	pub async fn loaded(&self) { self.loaded.wait().await; }
 }
 
+/// The registrations a sender may queue traffic for.
+///
+/// A registration without a URL asked for no traffic, so it is left out.
+pub fn receivers(registrations: &Registrations) -> Receivers<'_> {
+	let has_destination: fn(&&RegistrationInfo) -> bool = |info| info.has_destination();
+
+	registrations.values().filter(has_destination)
+}
+
+/// MSC4502: the first requested scope this server does not know.
+///
+/// Such a scope grants nothing, since `has_scope` is only asked about known
+/// ones; it is most likely a typo the operator should hear about.
+#[implement(RegistrationInfo)]
+#[must_use]
+pub fn unknown_scope(&self) -> Option<&str> {
+	self.registration
+		.scopes
+		.iter()
+		.map(String::as_str)
+		.find(|scope| !KNOWN_SCOPES.contains(scope))
+}
+
+/// MSC4512: the id of another registration holding the same proxy prefix.
+///
+/// The registration's own id is passed over, so re-registering it works.
+fn claim_holder<'a>(
+	registrations: &'a Registrations,
+	registration_info: &RegistrationInfo,
+) -> Option<&'a str> {
+	let prefix = registration_info.proxy_prefix?;
+	let id = &registration_info.registration.id;
+
+	registrations
+		.values()
+		.find(|loaded| loaded.registration.id != *id && loaded.proxy_prefix == Some(prefix))
+		.map(|holder| holder.registration.id.as_str())
+}
+
 /// Refuses an `as_token` another id holds, and creates a missing sender user.
 ///
 /// The caller inserts the registration under the same write guard.
@@ -370,6 +474,34 @@ async fn admit_registration(
 	Ok(())
 }
 
+/// Warns that native LiveKit answers requests the proxy claim covers.
+///
+/// A native route owns its exact path and is matched before the proxy, so with
+/// `[global.livekit]` set the claim keeps only the LiveKit paths native LiveKit
+/// does not serve. It is a warning rather than a refusal, so the registration
+/// still loads with everything else it grants.
+#[implement(Service)]
+fn warn_native_livekit(&self, registration_info: &RegistrationInfo) {
+	let shadowed = self.services.config.livekit.is_enabled()
+		&& NATIVE_LIVEKIT_PATHS
+			.iter()
+			.any(|path| registration_info.proxy_covers(path));
+
+	if let Some(claim) = registration_info
+		.proxy_prefix
+		.filter(|_| shadowed)
+	{
+		let id = &registration_info.registration.id;
+
+		warn!(
+			%id,
+			%claim,
+			"Native LiveKit answers the get_token and delegate_delayed_leave requests this \
+			 appservice's proxy claim covers"
+		);
+	}
+}
+
 /// Whether `register_appservice` persisted this id, which an id loaded from
 /// the configuration or `appservice_dir` never is.
 #[implement(Service)]
@@ -406,6 +538,16 @@ fn unix_client(&self, path: &str) -> Result<Client> {
 			Ok(client)
 		},
 	}
+}
+
+/// The registration's URL, absent when it asks for no traffic.
+///
+/// A `null` or empty URL is taken as absent too.
+fn destination(registration: &Registration) -> Option<&str> {
+	registration
+		.url
+		.as_deref()
+		.filter(|url| !url.is_empty() && *url != "null")
 }
 
 fn socket_path(url: &str) -> Result<Option<&str>> {

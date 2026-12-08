@@ -12,10 +12,13 @@ use std::{
 
 use futures::{StreamExt, TryStreamExt};
 use ruma::{
-	EventId, OwnedEventId, RoomId, UserId, api::client::threads::get_threads::v1::IncludeThreads,
-	event_id, events::StateEventType, room_id, user_id,
+	EventId, OwnedEventId, RoomId, UserId,
+	api::client::threads::get_threads::v1::IncludeThreads,
+	event_id,
+	events::{StateEventType, relation::RelationType},
+	room_id, user_id,
 };
-use serde_json::{Value, json, to_string, to_value};
+use serde_json::{Value, json, to_value};
 use tuwunel_core::{
 	Result,
 	config::Figment,
@@ -25,16 +28,19 @@ use tuwunel_core::{
 use tuwunel_database::Json;
 use tuwunel_matrix::{
 	Event,
-	pdu::{PduCount, PduEvent, PduId, RawPduId},
+	pdu::{DELAY_ID, PduCount, PduEvent, PduId, RawPduId},
 };
 
 use crate::{
 	Services,
-	rooms::{short::ShortRoomId, threads::thread_root},
+	rooms::{short::ShortRoomId, state_compressor::CompressedStateEvent, threads::thread_root},
 	test_utils::{fixture, poll_once},
 };
 
-/// A room with just its create event, so redaction can read its version.
+/// A room with just its create event and world-readable history.
+///
+/// Redaction reads the room version from the create event, and the history
+/// lets the reader be shown every reply.
 struct Room<'a>(&'a Services, ShortRoomId, &'static RoomId);
 
 /// The root's stored count when the redacted reply's write is announced.
@@ -206,6 +212,74 @@ async fn redacting_uncounted_replies_keeps_the_count() -> Result {
 	other.redact(&elsewhere).await?;
 
 	assert_eq!(room.count(&root).await?, 1);
+
+	Ok(())
+}
+
+#[tokio::test]
+async fn redacted_relation_child_counts_the_replies_it_roots() -> Result {
+	let Some(fixture) = fixture(Figment::new()).await? else {
+		return Ok(());
+	};
+
+	let room = Room::new(&fixture.services).await?;
+	let [target, root, early, late] = ["target", "root", "early", "late"].map(id);
+
+	room.append(1, &target, text()).await?;
+	room.append(2, &root, edit(&target)).await?;
+
+	// An edit roots no thread, so its reply is accepted but not counted.
+	room.append(3, &early, thread(&root)).await?;
+	assert_eq!(room.count(&root).await?, Value::Null);
+
+	// Redaction strips the edit's relation, and its caller records the reply it has.
+	assert!(room.redact_pdu(&root).await?, "the redacted edit may root a thread");
+	assert_eq!(room.count(&root).await?, Value::Null);
+
+	let threads = &fixture.services.threads;
+
+	threads.adopt_replies(&root).await?;
+
+	assert_eq!(room.count(&root).await?, 1);
+	assert_eq!(room.listed().await?, [&*root]);
+
+	room.append(4, &late, thread(&root)).await?;
+	room.redact(&early).await?;
+
+	assert_eq!((room.count(&root).await?, room.latest(&root).await?), (json!(1), json!(late)));
+	assert_eq!(room.listed().await?, [&*root]);
+
+	room.redact(&late).await?;
+
+	let unlisted: [&EventId; 0] = [];
+
+	assert_eq!(room.listed().await?, unlisted);
+
+	Ok(())
+}
+
+#[tokio::test]
+async fn redacted_relation_child_drops_the_summary_it_held() -> Result {
+	let Some(fixture) = fixture(Figment::new()).await? else {
+		return Ok(());
+	};
+
+	let room = Room::new(&fixture.services).await?;
+	let [target, root, first, second] = ["target", "root", "first", "second"].map(id);
+
+	room.append(1, &target, text()).await?;
+	room.append(2, &root, edit(&target)).await?;
+	room.append(3, &first, thread(&root)).await?;
+	room.append(4, &second, thread(&root)).await?;
+
+	// A summary an earlier version left on the edit, counting replies since gone.
+	let stale = json!({ "m.relations": { "m.thread": { "count": 3 } } });
+
+	room.set_unsigned(&root, &stale).await?;
+	room.redact(&root).await?;
+
+	// The replies are recorded oldest first, so the newest ends up as the latest.
+	assert_eq!((room.count(&root).await?, room.latest(&root).await?), (json!(2), json!(second)));
 
 	Ok(())
 }
@@ -415,8 +489,9 @@ async fn redacted_self_rooted_reply_keeps_no_summary() -> Result {
 	let room = Room::new(&fixture.services).await?;
 	let looped = id("looped");
 
+	// A thread reply is a relation's child, so it roots no thread, not even its own.
 	room.append(1, &looped, thread(&looped)).await?;
-	assert_eq!(room.count(&looped).await?, 1);
+	assert_eq!(room.count(&looped).await?, Value::Null);
 
 	room.redact(&looped).await?;
 
@@ -450,12 +525,14 @@ async fn redacting_the_latest_reply_shows_the_newest_remaining_one() -> Result {
 
 	room.redact(&third).await?;
 
-	let served = services.timeline.get_pdu(&root).await?;
-	let served = services
-		.pdu_metadata
-		.bundle_aggregations(sender(), served);
+	let served = room.served(&root, sender()).await?;
 
-	assert!(!to_string(&served.await)?.contains("secret"));
+	assert!(!served.to_string().contains("secret"));
+	assert_eq!(
+		served["unsigned"]["m.relations"]["m.thread"]["latest_event"]["event_id"],
+		json!(second),
+	);
+
 	assert_eq!(room.latest(&root).await?, json!(second));
 
 	room.redact(&second).await?;
@@ -465,6 +542,137 @@ async fn redacting_the_latest_reply_shows_the_newest_remaining_one() -> Result {
 		room.stored(&root).await?.1["unsigned"]
 			.get("m.relations")
 			.is_none()
+	);
+
+	Ok(())
+}
+
+#[implement(Room, params = "<'_>")]
+async fn served(&self, event_id: &EventId, user: &UserId) -> Result<Value> {
+	let Self(services, ..) = self;
+	let pdu = services.timeline.get_pdu(event_id).await?;
+	let served = services
+		.pdu_metadata
+		.bundle_aggregations(user, pdu)
+		.await;
+
+	Ok(to_value(served)?)
+}
+
+#[tokio::test]
+async fn own_latest_reply_is_served_unfolded() -> Result {
+	let config = Figment::new().merge(("rooms.relations.bundle_edits", true));
+	let Some(fixture) = fixture(config).await? else {
+		return Ok(());
+	};
+
+	let services = &fixture.services;
+	let room = Room::new(services).await?;
+	let [root, latest, edited_root, edited, replacement] =
+		["root", "latest", "edited-root", "edited", "replacement"].map(id);
+
+	room.append(1, &root, text()).await?;
+	room.append(2, &latest, thread(&root)).await?;
+	room.append(3, &edited_root, text()).await?;
+	room.append(4, &edited, thread(&edited_root))
+		.await?;
+
+	room.append(5, &replacement, edit(&edited))
+		.await?;
+
+	let replacement_pdu = services.timeline.get_pdu(&replacement).await?;
+	let kind = RelationType::Replacement;
+
+	services
+		.pdu_metadata
+		.add_typed_relation(room.1, PduCount::Normal(5), &edited, &replacement_pdu, kind)
+		.await;
+
+	// The sender's private fields, and a summary of its own an older release left.
+	let unsigned = json!({
+		"transaction_id": "own-txn",
+		DELAY_ID: "own-delay",
+		"m.relations": { "m.thread": { "count": 1 } },
+	});
+
+	room.set_unsigned(&latest, &unsigned).await?;
+	room.set_unsigned(&edited, &unsigned).await?;
+
+	let own = room.served(&root, sender()).await?;
+	let own = &own["unsigned"]["m.relations"]["m.thread"]["latest_event"]["unsigned"];
+
+	assert_eq!(own["transaction_id"], "own-txn");
+	assert_eq!(own[DELAY_ID], "own-delay");
+	assert!(own.get("m.relations").is_none(), "the latest event kept a summary of its own");
+
+	let own = room.served(&edited_root, sender()).await?;
+	let own = &own["unsigned"]["m.relations"]["m.thread"]["latest_event"]["unsigned"];
+
+	assert_eq!(own["transaction_id"], "own-txn", "the edit fold dropped the private fields");
+	assert_eq!(own["m.relations"]["m.replace"]["event_id"], json!(replacement));
+	assert!(
+		own["m.relations"].get("m.thread").is_none(),
+		"the edit fold kept a stored summary"
+	);
+
+	let other = room
+		.served(&root, user_id!("@bob:localhost"))
+		.await?;
+
+	assert!(
+		other["unsigned"]["m.relations"]["m.thread"]["latest_event"]
+			.get("unsigned")
+			.is_none(),
+		"another member was served the sender's private fields",
+	);
+
+	Ok(())
+}
+
+#[implement(Room, params = "<'_>")]
+async fn set_unsigned(&self, event_id: &EventId, unsigned: &Value) -> Result {
+	let (pdu_id, mut pdu) = self.stored(event_id).await?;
+
+	pdu["unsigned"] = unsigned.clone();
+	self.0.db["pduid_pdu"].raw_put(pdu_id, Json(&pdu));
+
+	Ok(())
+}
+
+#[tokio::test]
+async fn own_latest_reload_failure_drops_the_summary() -> Result {
+	let Some(fixture) = fixture(Figment::new()).await? else {
+		return Ok(());
+	};
+
+	let services = &fixture.services;
+	let room = Room::new(services).await?;
+	let [root, latest] = ["root", "latest"].map(id);
+
+	room.append(1, &root, text()).await?;
+	room.append(2, &latest, thread(&root)).await?;
+
+	// The view still loads the reply by its row and swaps it in, while the
+	// sender's reload, which reads it by event ID, now fails.
+	services.db["eventid_pduid"].remove(latest.as_bytes());
+
+	let own = room.served(&root, sender()).await?;
+
+	assert!(
+		own["unsigned"].get("m.relations").is_none(),
+		"the sender was served the latest reply without their private fields",
+	);
+
+	let other = room
+		.served(&root, user_id!("@bob:localhost"))
+		.await?;
+
+	let thread = &other["unsigned"]["m.relations"]["m.thread"];
+
+	assert_eq!(
+		thread["latest_event"]["event_id"],
+		json!(latest),
+		"another member lost the summary"
 	);
 
 	Ok(())
@@ -511,23 +719,16 @@ async fn replacement_error_omits_the_redacted_latest_and_decrements_count() -> R
 			.is_some()
 	);
 
-	let served = services.timeline.get_pdu(&root).await?;
-	let served = services
-		.pdu_metadata
-		.bundle_aggregations(sender(), served)
-		.await;
+	let served = room.served(&root, sender()).await?;
 
 	assert!(
-		to_string(&served)?
+		served
+			.to_string()
 			.contains("redacted thread preview secret")
 			.is_false()
 	);
 
-	assert!(
-		to_value(served)?["unsigned"]
-			.get("m.relations")
-			.is_none()
-	);
+	assert!(served["unsigned"].get("m.relations").is_none());
 
 	assert_eq!(room.latest(&root).await?, Value::Null);
 	assert_eq!(room.count(&root).await?, json!(2));
@@ -572,18 +773,9 @@ async fn replacement_search_counts_missing_relation_rows() -> Result {
 		before
 	);
 
-	let served = fixture.services.timeline.get_pdu(&root).await?;
-	let served = fixture
-		.services
-		.pdu_metadata
-		.bundle_aggregations(sender(), served)
-		.await;
+	let served = room.served(&root, sender()).await?;
 
-	assert!(
-		to_value(served)?["unsigned"]
-			.get("m.relations")
-			.is_none()
-	);
+	assert!(served["unsigned"].get("m.relations").is_none());
 
 	room.append(6, &later, thread(&root)).await?;
 
@@ -636,19 +828,16 @@ impl<'a> Room<'a> {
 
 	async fn create(services: &'a Services, room: &'static RoomId) -> Result<Self> {
 		let (short, state) = (&services.short, &services.state);
-		let create = &id(&format!("create-{}", room.strip_sigil().replace(':', "-")));
+		let name = room.strip_sigil().replace(':', "-");
+		let create = &id(&format!("create-{name}"));
 		let content = json!({ "creator": sender(), "room_version": "10" });
-		let mut pdu = event(room, create, "m.room.create", content);
-
-		pdu["state_key"] = json!("");
-		services.db["eventid_outlierpdu"].raw_put(create, Json(pdu));
-
-		let key = short.get_or_create_shortstatekey(&StateEventType::RoomCreate, "");
-		let compressed = services
-			.state_compressor
-			.compress_state_event(key.await, create);
-
-		let state_hash = state.set_event_state(create, room, Arc::new([compressed.await].into()));
+		let create_state = put_state(services, room, create, StateEventType::RoomCreate, content);
+		let visibility = &id(&format!("visibility-{name}"));
+		let content = json!({ "history_visibility": "world_readable" });
+		let kind = StateEventType::RoomHistoryVisibility;
+		let visibility_state = put_state(services, room, visibility, kind, content);
+		let room_state = [create_state.await, visibility_state.await].into();
+		let state_hash = state.set_event_state(create, room, Arc::new(room_state));
 
 		state.set_room_state(room, state_hash.await?, &state.mutex.lock(room).await);
 
@@ -692,7 +881,21 @@ impl<'a> Room<'a> {
 		Ok((pdu_id, pdu))
 	}
 
+	/// Redact an event as `append_pdu` does.
+	///
+	/// A root the redaction lets start a thread then records its replies.
 	async fn redact(&self, target: &EventId) -> Result {
+		if !self.redact_pdu(target).await? {
+			return Ok(());
+		}
+
+		self.0.threads.adopt_replies(target).await
+	}
+
+	/// Redact an event without recording the replies it leaves to its caller.
+	///
+	/// Returns whether the target now roots a thread with replies to record.
+	async fn redact_pdu(&self, target: &EventId) -> Result<bool> {
 		let Self(services, shortroomid, room) = self;
 		let content = json!({ "redacts": target });
 		let reason = event(room, event_id!("$redaction:localhost"), "m.room.redaction", content);
@@ -745,6 +948,32 @@ impl Wake for CountAtReplyWrite {
 		*count.lock().expect("locked") =
 			root["unsigned"]["m.relations"]["m.thread"]["count"].clone();
 	}
+}
+
+/// Store a state event as an outlier and return its room-state entry.
+///
+/// The event's state key is empty, which every state event here uses.
+async fn put_state(
+	services: &Services,
+	room: &RoomId,
+	event_id: &EventId,
+	kind: StateEventType,
+	content: Value,
+) -> CompressedStateEvent {
+	let mut pdu = event(room, event_id, &kind.to_string(), content);
+
+	pdu["state_key"] = json!("");
+	services.db["eventid_outlierpdu"].raw_put(event_id, Json(pdu));
+
+	let key = services
+		.short
+		.get_or_create_shortstatekey(&kind, "")
+		.await;
+
+	services
+		.state_compressor
+		.compress_state_event(key, event_id)
+		.await
 }
 
 fn id(name: &str) -> OwnedEventId {

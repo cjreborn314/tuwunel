@@ -30,11 +30,11 @@ variable "git_ref_name" {
 cargo_feat_sets = {
     none = ""
     # Default features
-    default = "brotli_compression,bzip2_compression,console,cpu_affinity,direct_tls,element_hacks,email,gcs_storage,gzip_compression,io_uring,jemalloc,jemalloc_conf,jwt_login,ldap,lz4_compression,markdown,mas,media_thumbnail,oidc,release_max_log_level,s3_storage,sentry_telemetry,synapse_admin,systemd,url_preview,zstd_compression"
+    default = "brotli_compression,bzip2_compression,console,cpu_affinity,direct_tls,element_hacks,email,gcs_storage,gzip_compression,io_uring,jemalloc,jemalloc_conf,jwt_login,ldap,livekit,lz4_compression,markdown,mas,media_thumbnail,oidc,release_max_log_level,s3_storage,sentry_telemetry,synapse_admin,systemd,url_preview,zstd_compression"
     # Default features sans release_max_log_level
-    logging = "brotli_compression,bzip2_compression,console,cpu_affinity,direct_tls,element_hacks,email,gcs_storage,gzip_compression,io_uring,jemalloc,jemalloc_conf,jwt_login,ldap,lz4_compression,markdown,mas,media_thumbnail,oidc,s3_storage,sentry_telemetry,synapse_admin,systemd,url_preview,zstd_compression"
+    logging = "brotli_compression,bzip2_compression,console,cpu_affinity,direct_tls,element_hacks,email,gcs_storage,gzip_compression,io_uring,jemalloc,jemalloc_conf,jwt_login,ldap,livekit,lz4_compression,markdown,mas,media_thumbnail,oidc,s3_storage,sentry_telemetry,synapse_admin,systemd,url_preview,zstd_compression"
     # All features
-    all = "brotli_compression,bzip2_compression,console,cpu_affinity,direct_tls,element_hacks,email,gcs_storage,gzip_compression,io_uring,jemalloc,jemalloc_conf,jemalloc_prof,jemalloc_stats,jwt_login,ldap,lz4_compression,markdown,mas,media_thumbnail,oidc,perf_measurements,release_max_log_level,s3_storage,sentry_telemetry,synapse_admin,systemd,tokio_console,tuwunel_mods,url_preview,zstd_compression"
+    all = "brotli_compression,bzip2_compression,console,cpu_affinity,direct_tls,element_hacks,email,gcs_storage,gzip_compression,io_uring,jemalloc,jemalloc_conf,jemalloc_prof,jemalloc_stats,jwt_login,ldap,livekit,lz4_compression,markdown,mas,media_thumbnail,oidc,perf_measurements,release_max_log_level,s3_storage,sentry_telemetry,synapse_admin,systemd,tokio_console,tuwunel_mods,url_preview,zstd_compression"
 }
 variable "cargo_features_always" {
     default = "direct_tls"
@@ -54,11 +54,14 @@ variable "install_prefix" {
 variable "rust_msrv" {
     default = "stable"
 }
+variable "rust_stable" {
+    default = "stable"
+}
 variable "rust_nightly" {
     default = "nightly"
 }
 variable "rust_toolchains" {
-    default = "[\"nightly\", \"msrv\"]"
+    default = "[\"nightly\", \"stable\", \"msrv\"]"
 }
 variable "rust_targets" {
     default = "[\"x86_64-unknown-linux-gnu\"]"
@@ -359,6 +362,7 @@ group "tests" {
         "matrix-compliance",
         "mas",
         "playwright",
+        "policyserv",
         "smoke",
         "unit",
     ]
@@ -606,6 +610,36 @@ target "mas-testee" {
 }
 
 #
+# Policy server integration test (policyserv joined to a tuwunel room, MSC4284)
+#
+
+group "policyserv" {
+    targets = [
+        "policyserv-testee",
+    ]
+}
+
+# Tuwunel SUT for the policyserv integration test, tagged as mas-testee is; the
+# runner (docker/lib/policyserv-runner.sh) references the long elem name.
+target "policyserv-testee" {
+    name = elem("policyserv-testee", [cargo_profile, rust_toolchain, rust_target, feat_set, sys_name, sys_version, sys_target])
+    tags = [
+        elem_tag("policyserv-testee", [cargo_profile, rust_toolchain, rust_target, feat_set, sys_name, sys_version, sys_target], "latest"),
+        "tuwunel-policyserv-testee:latest",
+    ]
+    target = "policyserv-testee"
+    output = ["type=docker,compression=zstd,mode=min,compression-level=${cache_compress_level}"]
+    dockerfile = "${docker_dir}/Dockerfile.policyserv"
+    matrix = cargo_rust_feat_sys
+    inherits = [
+        elem("install", [cargo_profile, rust_toolchain, rust_target, feat_set, sys_name, sys_version, sys_target])
+    ]
+    contexts = {
+        input = elem("target:install", [cargo_profile, rust_toolchain, rust_target, feat_set, sys_name, sys_version, sys_target])
+    }
+}
+
+#
 # Complement Crypto tests (E2EE suite driven against tuwunel)
 #
 
@@ -842,14 +876,14 @@ target "rust-sdk-valgrind" {
         mrsdk_test_args = ""
         mrsdk_startup_delay = "30s"
         mrsdk_skip_list =<<EOF
-            --skip test_delayed_invite_response_and_sent_message_decryption
             --skip test_history_share_on_invite
             --skip test_history_sharing_session_merging
             --skip test_transitive_history_share_with_withhelds
             --skip test_latest_event_few_rooms
             --skip test_latest_thread_event_is_redecrypted_and_updated
-            --skip test_event_with_context
-            --skip test_repeated_join_leave
+            --skip test_empty_room_accept_invite
+            --skip test_invite_declined_and_later_accepted
+            --skip test_mutual_sas_verification_with_notification_client_ignores_verification_events
 EOF
     }
 }
@@ -878,14 +912,14 @@ target "rust-sdk-integ" {
         mrsdk_test_args = "--no-fail-fast"
 
         mrsdk_skip_list =<<EOF
-            --skip test_delayed_invite_response_and_sent_message_decryption
             --skip test_history_share_on_invite
             --skip test_history_sharing_session_merging
             --skip test_transitive_history_share_with_withhelds
             --skip test_latest_event_few_rooms
             --skip test_latest_thread_event_is_redecrypted_and_updated
-            --skip test_event_with_context
-            --skip test_repeated_join_leave
+            --skip test_empty_room_accept_invite
+            --skip test_invite_declined_and_later_accepted
+            --skip test_mutual_sas_verification_with_notification_client_ignores_verification_events
 EOF
     }
 }
@@ -2324,6 +2358,8 @@ target "rust" {
         rust_toolchain = (
             rust_toolchain == "msrv"?
                 rust_msrv:
+            rust_toolchain == "stable"?
+                rust_stable:
             rust_toolchain == "nightly"?
                 rust_nightly:
                 rust_toolchain

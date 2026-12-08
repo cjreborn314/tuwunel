@@ -219,6 +219,20 @@ pub(super) static MAPS: &[Descriptor] = &[
 		..descriptor::RANDOM_SMALL
 	},
 	Descriptor {
+		name: "lkparticipant_delegation",
+		key_size_hint: Some(88),
+		val_size_hint: Some(128),
+		..descriptor::RANDOM_SMALL
+	},
+	Descriptor {
+		name: "lkparticipant_roomuserid",
+		ttl: 60 * 60 * 24 * 7, // a participant connected for longer escapes revalidation
+		// A row per participant, of about 180 bytes: some 3 million, a week at 420,000 a day.
+		// An evicted row escapes revalidation, so the cap sits far above organic load.
+		limit_size: 1024 * 1024 * 512,
+		..descriptor::RANDOM_SMALL_CACHE
+	},
+	Descriptor {
 		name: "logintoken_expiresatuserid",
 		..descriptor::RANDOM_SMALL
 	},
@@ -316,6 +330,12 @@ pub(super) static MAPS: &[Descriptor] = &[
 		..descriptor::SEQUENTIAL
 	},
 	Descriptor {
+		name: "pduid_stickyuntil",
+		key_size_hint: Some(16),
+		val_size_hint: Some(8),
+		..descriptor::SEQUENTIAL_SMALL
+	},
+	Descriptor {
 		name: "profilechangeid_userid",
 		..descriptor::RANDOM
 	},
@@ -388,6 +408,12 @@ pub(super) static MAPS: &[Descriptor] = &[
 		..descriptor::RANDOM_SMALL
 	},
 	Descriptor {
+		name: "roomid_softfailedsticky",
+		key_size_hint: Some(64),
+		val_size_hint: Some(8),
+		..descriptor::RANDOM_SMALL
+	},
+	Descriptor {
 		name: "roomid_spacehierarchy",
 		limit_size: 1024 * 1024 * 64,
 		ttl: 60 * 60 * 24 * 7, // above cache.space_hierarchy.ttl_max (18h default)
@@ -443,6 +469,14 @@ pub(super) static MAPS: &[Descriptor] = &[
 		name: "roomuserid_leftcount",
 		val_size_hint: Some(8),
 		..descriptor::RANDOM
+	},
+	Descriptor {
+		name: "roomuserid_lkparticipant",
+		ttl: 60 * 60 * 24 * 7, // a participant connected for longer escapes its kick
+		// A row per token, of about 200 bytes: some 2.7 million, a week at 380,000 a day.
+		// An evicted row escapes its kick, so the cap sits far above organic load.
+		limit_size: 1024 * 1024 * 512,
+		..descriptor::RANDOM_SMALL_CACHE
 	},
 	Descriptor {
 		name: "roomuserid_knockedcount",
@@ -754,6 +788,11 @@ pub(super) static MAPS: &[Descriptor] = &[
 	Descriptor {
 		name: "userid_usersigningkeyid",
 		..descriptor::RANDOM_SMALL
+	},
+	Descriptor {
+		name: "useridbrowsersession_createdat",
+		ttl: 60 * 60 * 24 * 90, // the browser_session_ttl cap; reads also check expiry
+		..descriptor::RANDOM_SMALL_CACHE
 	},
 	Descriptor {
 		name: "useridcount_notification",
